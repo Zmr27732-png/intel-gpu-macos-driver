@@ -908,6 +908,7 @@ bool IntelXe::start(IOService *provider) {
 	// IntelXe Manager's power settings, kept in NVRAM, read before SLPC starts (xe_core.cpp sends them at its init):
 	// intelxe-gpu-profile 0 base / 1 power saving (SLPC_PARAM_POWER_PROFILE), intelxe-gpu-min-mhz and intelxe-gpu-max-mhz
 	// (SLPC global min / max; 0 = the default). "ok" or anything not a number counts as absent.
+	int nvSlpcMin = -1;
 	{
 		auto nvInt = [](const char *key, int lo, int hi, int *out) {
 			IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
@@ -925,7 +926,7 @@ bool IntelXe::start(IOService *provider) {
 			opt->release();
 		};
 		nvInt("intelxe-gpu-profile", 0, 1, &gSlpcProfile);
-		nvInt("intelxe-gpu-min-mhz", 0, 3000, &gSlpcMin);
+		nvInt("intelxe-gpu-min-mhz", 0, 3000, &nvSlpcMin);
 		nvInt("intelxe-gpu-max-mhz", 0, 3000, &gSlpcMax);
 	}
 	int wf = 0;   // rb7q: debug.intelxe.surfvram_wsfull at boot (default 1)
@@ -977,7 +978,7 @@ bool IntelXe::start(IOService *provider) {
 			plat->hucFw ? plat->hucFw : "none");
 		return false;
 	}
-	if (gSlpcMin == 0 && xePlatformSlpcMinPrimary(plat)) gSlpcMin = 1200;   // BMG_MIN_FREQ on discrete BMG only
+	gSlpcMin = nvSlpcMin > 0 ? nvSlpcMin : (xePlatformSlpcMinPrimary(plat) ? 1200 : 0);   // BMG_MIN_FREQ on BMG only; LNL uses RPn
 	gXePlat = plat;
 	gXePlatId = id;
 	{
@@ -2544,14 +2545,18 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	ads->ads.scheduler_policies = aG + offsetof(guc_ads_blob, policies);
 	ads->ads.gt_system_info = aG + offsetof(guc_ads_blob, system_info);
 	ads->ads.private_data = aG + (uint32_t)privOff;
-	if (full) {   // guc_waklv_init for graphics 20.01: 18024947630, 16022287689, 14022293748/22019794406, 16026508708
-		static const uint32_t klvs[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16};
-		// media 13.01: 16026508708 (RESET_BB_STACK_PTR_ON_VF_SWITCH), 14025515070 (CLR_CS_INDIRECT_RING_STATE, fw >= 70.53)
+	if (full) {   // guc_waklv_init: graphics 20.01 (18024947630, 16022287689, 14022293748/22019794406, 16026508708);
+		// on LNL 14025515070 (0x900e) applies to both GTs; media 13.01: 16026508708, 14025515070 (fw >= 70.53)
+		static const uint32_t klvsBmg[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16};
+		static const uint32_t klvsLnl[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16, 0x900eu << 16};
 		static const uint32_t mklvs[] = {0x900bu << 16, 0x900eu << 16};
+		const uint32_t *kptr = gt ? mklvs : (gXePlat->platform == XE_LUNARLAKE ? klvsLnl : klvsBmg);
+		const uint32_t ksz = gt ? (uint32_t)sizeof(mklvs)
+		                        : (gXePlat->platform == XE_LUNARLAKE ? (uint32_t)sizeof(klvsLnl) : (uint32_t)sizeof(klvsBmg));
 		const uint32_t off = (sizeof(guc_ads_blob) + 63) & ~63u;
-		memcpy(static_cast<uint8_t *>(adsM->getBytesNoCopy()) + off, gt ? mklvs : klvs, gt ? sizeof(mklvs) : sizeof(klvs));
+		memcpy(static_cast<uint8_t *>(adsM->getBytesNoCopy()) + off, kptr, ksz);
 		ads->ads.wa_klv_addr_lo = aG + off;
-		ads->ads.wa_klv_size = gt ? sizeof(mklvs) : sizeof(klvs);
+		ads->ads.wa_klv_size = ksz;
 	}
 	if (full) adsRegsets(ads, static_cast<uint8_t *>(adsM->getBytesNoCopy()) + regsetOff, aG + (uint32_t)regsetOff, 0x1000, gt);
 	// rb7j: guc_um_init_params (has_usm, primary GT): the three UM queues, by DPA (pre-Xe3p: the GAM writes them through
@@ -3148,6 +3153,7 @@ int IntelXe::firstBatchSetupOnly() {
 	wr(0x8828, (rd(0x8828) & ~(1u << 18)) | 1u << 23);   // CCCHKNREG1 compression overfetch (tuning, flat CCS)
 	setBits(0xb108, 1u << 28);                        // L3SQCREG3 COMPPWOVERFETCHEN (tuning)
 	setBits(0xb104, 1u << 20);                        // L3SQCREG2 COMPMEMRD256BOVRFETCHEN (tuning)
+	if (gXePlat->graphicsVerx100 == 2004) setBits(0xb154, 1u << 17);   // SCRATCH3_LBCF RWFLUSHALLEN (xe_tuning.c LNL)
 	field(0x4148, 0xf, 0);                            // STATELESS_COMPRESSION_CTRL format 0 (tuning)
 	// rb7p: 18041344222 (xe_wa.c:394, engine_was: GRAPHICS_VERSION_RANGE(2001, 3000), first render or compute engine,
 	// xe_rtp_match_gt_has_discontiguous_dss_groups): TDL_CHICKEN EUSTALL_PERF_SAMPLING_DISABLE (MCR 0xe5f4 bit 5, masked)

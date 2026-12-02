@@ -7485,9 +7485,9 @@ static int vmBindRange(XeVm *vm, XeBo *bo, uint64_t off, uint64_t addr, uint64_t
 // compression. WAS: MAP only, 16-19 and 32+ refused, so 28-31 reached the PTEs, entries this driver (as xe) never
 // programs (IntelXe::programPatMocs writes 28). Mesa uses 0, 1, 6, 9 and 11 (intel_device_info XE2_PAT_ENTRIES; host
 // pointers: 1, cached-coherent), the same index for an unbind as for its bind.
-static constexpr uint32_t kPatComp = 0x0220de00u;                 // XE2_COMP_EN: 9-12, 14, 15, 21, 25
+static constexpr uint32_t kPatComp = 0x2220de00u;                 // XE2_COMP_EN: 9-12, 14, 15, 21, 25, 29 (CLOS3 on LNL)
 static constexpr uint32_t kPatReserved = 0x000f0000u;             // 16-19: coh_mode 0
-static constexpr uint32_t kPatCoherent = 0x0cc000b6u;             // coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27
+static constexpr uint32_t kPatCoherent = 0xccc000b6u;             // coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27, 30, 31
 // n_entries: gXePlat->patEntries. The three masks are xe2_pat_table's (graphics 20).
 static int patCheck(const drm_xe_vm_bind_op &op) {
 	const uint32_t bit = op.pat_index < 32 ? 1u << op.pat_index : 0;
@@ -8515,7 +8515,8 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 		return m;
 	}
 	if (bo && !bo->vram && bo->sys) {
-		*wc = false;
+		// On integrated GPUs without always-coherent sysmem (LNL), WC BOs must be mapped write-combined by the CPU.
+		*wc = !xePlatformSysAlwaysCoherent(gXePlat) && bo->caching == DRM_XE_GEM_CPU_CACHING_WC;
 		bo->sys->retain();
 		m = bo->sys;
 	}
@@ -10742,7 +10743,8 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			auto *g = reinterpret_cast<drm_get_cap *>(buf);
 			g->value = g->capability == DRM_CAP_SYNCOBJ || g->capability == DRM_CAP_SYNCOBJ_TIMELINE ||
 				g->capability == INTELXE_CAP_SURFACE_FENCES;
-			if (g->capability == INTELXE_CAP_SURFACE_VRAM) g->value = gSurfVram > 0 ? (uint64_t)gSurfVram : 0;
+			if (g->capability == INTELXE_CAP_SURFACE_VRAM)
+				g->value = (xePlatformHasVram(gXePlat) && gSurfVram > 0) ? (uint64_t)gSurfVram : 0;
 			// WindowServer reads tiled backings (SURFACE_VRAM2). A plain read: this runs under the client lock, which
 			// gClientsLock comes before (lock order), and the answer is a hint taken again at each swapchain.
 			if (g->capability == INTELXE_CAP_STATUS_PAGE) g->value = kStatusPageType;
@@ -10964,7 +10966,9 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
-				m->offset = (uint64_t)m->handle << 12;
+				// On integrated GPUs (LNL), set bit 63 for WC system BOs so xemac_mmap requests kIOMapWriteCombineCache.
+				const bool sysWc = !xePlatformSysAlwaysCoherent(gXePlat) && bo->caching == DRM_XE_GEM_CPU_CACHING_WC;
+				m->offset = (uint64_t)m->handle << 12 | (sysWc ? 1ull << 63 : 0);
 				break;
 			}
 			// The CPU must not see the VRAM before its clear has landed (a CPU fault waits for the BO's kernel fences).
