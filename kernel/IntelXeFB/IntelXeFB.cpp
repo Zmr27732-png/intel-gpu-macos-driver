@@ -501,6 +501,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	uint64_t fPclkCur = 0;            // the pixel clock now: a programmable mode may run another (M/N change)
 	uint32_t fDataMBoot = 0, fDataNBoot = 0, fLinkMBoot = 0, fLinkNBoot = 0, fLinetimeBoot = 0;
 	int fPipe = -1;
+	bool fIsLnl = false;              // Lunar Lake (xe2lpd, 8086:6420/64a0/64b0): adopt-only GOP stolen mode
 	uint32_t fLastFrame = 0;
 	bool fVblLocked = false;          // the timer follows the pipe's vblank timestamps
 	volatile bool fBlanked = false;   // display asleep: the plane is off (read by the VBL and cursor paths)
@@ -771,7 +772,13 @@ private:
 	}
 	void reloadGamma() { if (!fGammaOn) return; dispLock(); loadGammaLocked(); dispUnlock(); }
 
-	uint32_t rd(uint32_t off) const { return *(volatile uint32_t *)(fRegs + off); }
+	uint32_t rd(uint32_t off) const {
+		if (fIsLnl) {   // Wa_15015404425: four dummy writes to 0x130030 before every MMIO read on LNL
+			volatile uint32_t *wmb = (volatile uint32_t *)(fRegs + 0x130030);
+			*wmb = 0; *wmb = 0; *wmb = 0; *wmb = 0;
+		}
+		return *(volatile uint32_t *)(fRegs + off);
+	}
 	void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fRegs + off) = v; }
 	int auxXfer(uint32_t ctl, const uint8_t *tx, uint32_t txn, uint8_t *rx, uint32_t rxmax);
 	int i2cAux(uint32_t ctl, uint8_t req, const uint8_t *data, uint32_t len, uint8_t *out, uint8_t addr = 0x50);
@@ -798,7 +805,7 @@ private:
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
-		if (off && gDpms && fAux) {
+		if (off && gDpms && fAux && !fIsLnl) {
 			int r = linkAction(IntelXeLink::kPowerDown);
 			fDpmsDown = r == 0;
 			FBLOG("dpms: output %s (%d)", r ? "NOT powered down" : "powered down", r);
@@ -893,6 +900,7 @@ private:
 	// interrupt path (hpdWork) does. When the panel's own port goes away and comes back, its link is gone: retrain it on
 	// a thread call (about 150 ms, the sink's long-pulse case in intel_dp_detect / intel_dp_retrain_link).
 	void pollHpd() {
+		if (fIsLnl) return;   // LNL south display uses PICA, not PCH_MTL SDEISR (0xC4000)
 		uint32_t live = rd(SDEISR) & kHpdPins;
 		if (live == fHpd) return;
 		FBLOG("hotplug: live ports 0x%08x -> 0x%08x (polled)", fHpd, live);
@@ -998,6 +1006,7 @@ public:
 		return ((IntelXeFramebuffer *)ctx)->dpcd(addr, buf, len, write);
 	}
 	int linkAction(int action) {
+		if (fIsLnl) return -1;   // IntelXeLink is BMG C20 PHY only; LNL runs adopt-only GOP mode
 		if (!fRegs || fPipe < 0) return -1;
 		if (!fAux) { FBLOG("link: no AUX channel answered at start (no EDID), nothing to train over"); return -1; }
 		dispLock();
@@ -1964,6 +1973,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 void IntelXeFramebuffer::vrrProbeCaps()
 {
 	fVrrCapable = false;
+	if (fIsLnl || !fVrrAllowed) return;
 	if (!fEdidParse) { FBLOG("vrr: no EDID, not capable"); return; }
 	// drm_edid.c:6504 drm_get_monitor_range (v10m, fb/IntelXeEdid.cpp): EDID 1.4, continuous frequency, a range limits
 	// descriptor of the "range limits only" kind; min/max vertical rate with the 1.4 offset flags. v10l read the first
@@ -2212,7 +2222,7 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 		if (iir & PIPE_VBLANK) { fIrqVbl++; kick = true; }
 		if (iir & PIPE_FIFO_UNDERRUN) fIrqUnderruns++;
 	}
-	if (ctl & DE_PCH_IRQ) {
+	if (!fIsLnl && (ctl & DE_PCH_IRQ)) {
 		// gen8_read_and_ack_pch_irqs, then icp_irq_handler: SDEIIR acked first; the pins' long/short status latched in
 		// SHOTPLUG_CTL_TC/_DDI is read and written back (intel_de_rmw(.., 0, 0)), which clears it
 		const uint32_t sde = rd(SDEIIR);
@@ -2407,46 +2417,53 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 		wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) | PIPE_VBLANK | PIPE_FIFO_UNDERRUN);
 		wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
 		uint32_t tc = 0;
-		uint32_t hctl = rd(SHOTPLUG_CTL_TC), dctl = rd(SHOTPLUG_CTL_DDI);
-		if (!fHpdEnSaved) {   // the firmware's choice of pins, kept for every later registration (the wakes)
-			fHpdEnTc = hctl & 0x8888u; fHpdEnDdi = dctl & 0x88u; fSouthChicken1Boot = rd(SOUTH_CHICKEN1); fHpdEnSaved = true;
-		} else {
-			if ((hctl & 0x8888u) != fHpdEnTc || (dctl & 0x88u) != fHpdEnDdi)
-				FBLOG("hotplug: detection enables TC 0x%04x DDI 0x%02x (firmware's TC 0x%04x DDI 0x%02x, cleared by system sleep): set "
-				      "again (mtp_ddi/tc_hpd_detection_setup)", hctl & 0x8888u, dctl & 0x88u, fHpdEnTc, fHpdEnDdi);
-			const uint32_t sc = rd(SOUTH_CHICKEN1);
-			if (sc != fSouthChicken1Boot) {   // HPD inversion lives here (mtp_hpd_invert): back to what the firmware had
-				FBLOG("hotplug: SOUTH_CHICKEN1 0x%08x, firmware's 0x%08x: put back", sc, fSouthChicken1Boot);
-				wr(SOUTH_CHICKEN1, fSouthChicken1Boot);
+		if (!fIsLnl) {   // LNL south display uses PICA, not PCH_MTL SDE/SHOTPLUG (0xC4000)
+			uint32_t hctl = rd(SHOTPLUG_CTL_TC), dctl = rd(SHOTPLUG_CTL_DDI);
+			if (!fHpdEnSaved) {   // the firmware's choice of pins, kept for every later registration (the wakes)
+				fHpdEnTc = hctl & 0x8888u; fHpdEnDdi = dctl & 0x88u; fSouthChicken1Boot = rd(SOUTH_CHICKEN1); fHpdEnSaved = true;
+			} else {
+				if ((hctl & 0x8888u) != fHpdEnTc || (dctl & 0x88u) != fHpdEnDdi)
+					FBLOG("hotplug: detection enables TC 0x%04x DDI 0x%02x (firmware's TC 0x%04x DDI 0x%02x, cleared by system sleep): set "
+					      "again (mtp_ddi/tc_hpd_detection_setup)", hctl & 0x8888u, dctl & 0x88u, fHpdEnTc, fHpdEnDdi);
+				const uint32_t sc = rd(SOUTH_CHICKEN1);
+				if (sc != fSouthChicken1Boot) {   // HPD inversion lives here (mtp_hpd_invert): back to what the firmware had
+					FBLOG("hotplug: SOUTH_CHICKEN1 0x%08x, firmware's 0x%08x: put back", sc, fSouthChicken1Boot);
+					wr(SOUTH_CHICKEN1, fSouthChicken1Boot);
+				}
 			}
+			hctl |= fHpdEnTc; dctl |= fHpdEnDdi;
+			for (int pin = 0; pin < 4; pin++) if (hctl & (0x8u << (4 * pin))) tc |= 1u << (24 + pin);   // TC1-4 detection enabled
+			// mtp_hpd_irq_setup: the 250 us HPD filter (the firmware leaves a longer one, which can swallow a short pulse),
+			// then the detection enables (writing the sticky pulse status back clears it) and SDEIIR cleared before the
+			// pins are unmasked
+			if (fShpdFilterBoot == ~0u) fShpdFilterBoot = rd(SHPD_FILTER_CNT);
+			wr(SHPD_FILTER_CNT, SHPD_FILTER_CNT_250);
+			wr(SHOTPLUG_CTL_TC, hctl);
+			wr(SHOTPLUG_CTL_DDI, dctl);
+			wr(SDEIIR, rd(SDEIIR) & (tc | SDE_DDI_HOTPLUG_MASK));
+			wr(SDEIER, rd(SDEIER) | tc);
+			if (fHpdImrLock) IOSimpleLockLock(fHpdImrLock);
+			wr(SDEIMR, rd(SDEIMR) & ~(tc & ~fHpdStormMask));
+			if (fHpdImrLock) IOSimpleLockUnlock(fHpdImrLock);
 		}
-		hctl |= fHpdEnTc; dctl |= fHpdEnDdi;
-		for (int pin = 0; pin < 4; pin++) if (hctl & (0x8u << (4 * pin))) tc |= 1u << (24 + pin);   // TC1-4 detection enabled
-		// mtp_hpd_irq_setup: the 250 us HPD filter (the firmware leaves a longer one, which can swallow a short pulse),
-		// then the detection enables (writing the sticky pulse status back clears it) and SDEIIR cleared before the
-		// pins are unmasked
-		if (fShpdFilterBoot == ~0u) fShpdFilterBoot = rd(SHPD_FILTER_CNT);
-		wr(SHPD_FILTER_CNT, SHPD_FILTER_CNT_250);
-		wr(SHOTPLUG_CTL_TC, hctl);
-		wr(SHOTPLUG_CTL_DDI, dctl);
-		wr(SDEIIR, rd(SDEIIR) & (tc | SDE_DDI_HOTPLUG_MASK));
-		wr(SDEIER, rd(SDEIER) | tc);
-		if (fHpdImrLock) IOSimpleLockLock(fHpdImrLock);
-		wr(SDEIMR, rd(SDEIMR) & ~(tc & ~fHpdStormMask));
-		if (fHpdImrLock) IOSimpleLockUnlock(fHpdImrLock);
 		fIrqVblLast = fIrqVbl; fIrqMiss = 0;
 		fIrqOn = true;
 		wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
-		FBLOG("display irq: vblank (pipe %c) and hotplug (SDE 0x%08x, panel pin 0x%08x, filter 0x%x -> 0x%x) interrupts on",
-		      'A' + p, tc, fHpdPin, fShpdFilterBoot, SHPD_FILTER_CNT_250);
+		if (fIsLnl)
+			FBLOG("display irq: vblank (pipe %c) interrupt on (LNL: south HPD skipped)", 'A' + p);
+		else
+			FBLOG("display irq: vblank (pipe %c) and hotplug (SDE 0x%08x, panel pin 0x%08x, filter 0x%x -> 0x%x) interrupts on",
+			      'A' + p, tc, fHpdPin, fShpdFilterBoot, SHPD_FILTER_CNT_250);
 		return true;
 	}
 	fIrqOn = false;
 	wr(GEN11_DISPLAY_INT_CTL, 0);
 	wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) | PIPE_FIFO_UNDERRUN);   // as the firmware left it: vblank unmasked, nothing enabled
 	wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
-	wr(SDEIER, rd(SDEIER) & ~SDE_TC_HOTPLUG_MASK);
-	wr(SDEIMR, rd(SDEIMR) | SDE_TC_HOTPLUG_MASK);
+	if (!fIsLnl) {
+		wr(SDEIER, rd(SDEIER) & ~SDE_TC_HOTPLUG_MASK);
+		wr(SDEIMR, rd(SDEIMR) | SDE_TC_HOTPLUG_MASK);
+	}
 	if (fIntelXe && sym) (void)fIntelXe->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr);   // none in flight after this
 	if (sym) sym->release();
 	FBLOG("display irq: off (%u vblank, %u hotplug, %u underrun interrupts)", fIrqVbl, fIrqHpd, fIrqUnderruns);
@@ -2631,6 +2648,7 @@ void IntelXeFramebuffer::cursorBufferUpgrade()
 
 void IntelXeFramebuffer::l2Flush()
 {
+	if (fIsLnl) return;   // Wa_16023588340 L2 flush is BMG only
 	IOService *b = intelxe();
 	const OSSymbol *sym = OSSymbol::withCString("intelxeL2Flush");
 	const IOReturn r = (b && sym) ? b->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnUnsupported;
@@ -3196,7 +3214,7 @@ static_assert(kNumCoreRegs <= 48, "core register table");
 
 void IntelXeFramebuffer::coreSaveRestore(bool restore)
 {
-	if (fPipe < 0 || !fRegs) return;
+	if (fIsLnl || fPipe < 0 || !fRegs) return;
 	for (int i = 0; i < kNumCoreRegs; i++) {
 		const uint32_t off = kCoreRegs[i].off + (kCoreRegs[i].pipe ? (uint32_t)fPipe * 0x1000u : 0u);
 		if (!restore) { fCoreSaved[i] = rd(off); continue; }
@@ -3272,6 +3290,7 @@ void IntelXeFramebuffer::rewritePtes()
 void IntelXeFramebuffer::powerEvent(uint32_t event)
 {
 	if (fStopping || fPipe < 0) return;
+	if (fIsLnl) { FBLOG("LNL power event %u (adopt-only mode, display untouched)", event); return; }
 	if (event == 1) {
 		fSuspends++;
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);   // a guard from the last resume must not act during this sleep
@@ -3599,14 +3618,21 @@ bool IntelXeFramebuffer::start(IOService *provider)
 {
 	fPCI = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPCI) return false;
+	const uint16_t devId = fPCI->configRead16(kIOPCIConfigDeviceID);
+	fIsLnl = (devId == 0x6420 || devId == 0x64a0 || devId == 0x64b0);
 	char dummy[8];
+	if (fIsLnl) {
+		fScaling = false; fRates = false; fCommonRates = false;
+		fGammaAllowed = false; fVrrAllowed = false; fCurAllowed = false; fPipeBAllowed = false;
+		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (software cursor, no C20 modeset, copy scan-out)", devId);
+	}
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_noscale", dummy, sizeof(dummy))) { fScaling = false; FBLOG("scaled modes off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_norates", dummy, sizeof(dummy))) { fRates = false; FBLOG("other refresh rates off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_edidonly", dummy, sizeof(dummy))) { fCommonRates = false; FBLOG("VRR common rates off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nogamma", dummy, sizeof(dummy))) { fGammaAllowed = false; FBLOG("pipe gamma off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_novrr", dummy, sizeof(dummy))) { fVrrAllowed = false; FBLOG("VRR off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nohwcursor", dummy, sizeof(dummy))) { fCurAllowed = false; FBLOG("hardware cursor off by boot-arg"); }
-	{
+	if (!fIsLnl) {
 		char nv[8];
 		if (intelxeBootArg("IntelXeFB", "-intelxefb_pipeb", dummy, sizeof(dummy)) || (nvramRead("intelxefb-pipeb", nv, sizeof nv) && nv[0] == '1')) {
 			fPipeBAllowed = true;
@@ -3614,7 +3640,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		}
 	}
 	int vrrBoot = gVrrDefault;
-	if (intelxeBootArg("IntelXeFB", "intelxefb_vrr", &vrrBoot, sizeof(vrrBoot))) FBLOG("intelxefb_vrr=%d by boot-arg", vrrBoot);
+	if (!fIsLnl && intelxeBootArg("IntelXeFB", "intelxefb_vrr", &vrrBoot, sizeof(vrrBoot))) FBLOG("intelxefb_vrr=%d by boot-arg", vrrBoot);
 	fPCI->setMemoryEnable(true);
 	fMMIO = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	IODeviceMemory *ap = fPCI->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -3627,11 +3653,13 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	vrrProbeCaps();
 	buildModes();
 	(void)ggttReserve(fSurf, (uint64_t)fRowBytes * fHeight, "the firmware's surface");
-	fSlotsOwned = ggttReserve(kSlotGgtt, (uint64_t)kSlotSpan * kSlots, "the scan-out slots");
-	fSlotsOk = fSlotsOwned >= 0;
-	fCurOwned = ggttReserve(kCurGgtt, kCurBytes, "the cursor");
-	if (fCurOwned < 0) fCurAllowed = false;
-	fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
+	if (!fIsLnl) {
+		fSlotsOwned = ggttReserve(kSlotGgtt, (uint64_t)kSlotSpan * kSlots, "the scan-out slots");
+		fSlotsOk = fSlotsOwned >= 0;
+		fCurOwned = ggttReserve(kCurGgtt, kCurBytes, "the cursor");
+		if (fCurOwned < 0) fCurAllowed = false;
+		fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
+	}
 	{
 		// CDCLK_CTL bits 10:0, the CD frequency decimal: (MHz - 1) x 2 in u10.1 (intel_cdclk.c bxt_set_cdclk)
 		const uint32_t cd = rd(0x46000) & 0x7FF;
@@ -3727,7 +3755,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	// NMXAGDC offers the pipe gamma to IOPresentment only when this is published (debug.nmxagdc_gamma=1 as well)
 	if (fGammaAllowed) setProperty("IntelXeFBPipeGammaSize", (unsigned long long)kGammaSize, 32);
 	setProperty("IntelXeFBVram", fDpa, 64);
-	setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA runs), 4 (vblank phase)
+	// On LNL (adopt-only GOP mode), omit IntelXeFBScanoutVersion so NMXAccel uses the copy-to-scanout path (nvScanoutInfo)
+	if (!fIsLnl) setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA runs), 4 (vblank phase)
 	publishFlipWait();
 	if (IODeviceMemory *sm = IODeviceMemory::withRange(fSurfPhys, (IOPhysicalLength)fRowBytes * fHeight)) {
 		fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
@@ -3810,8 +3839,8 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	// no hotplug interrupt reaches hpdIrq after irqRegister(false) (IntelXe.kext: none in flight once unregistered)
 	if (fHpdCall) { thread_call_cancel(fHpdCall); while (!thread_call_free(fHpdCall)) { thread_call_cancel(fHpdCall); IOSleep(5); } fHpdCall = nullptr; }
 	if (fHpdReenableCall) { thread_call_cancel(fHpdReenableCall); while (!thread_call_free(fHpdReenableCall)) { thread_call_cancel(fHpdReenableCall); IOSleep(5); } fHpdReenableCall = nullptr; }
-	if (fRegs && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
-	if (fRegs && fPipe >= 0) { dispLock(); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
+	if (fRegs && !fIsLnl && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
+	if (fRegs && fPipe >= 0 && !fIsLnl) { dispLock(); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
 	if (fCurReady) {   // cursor plane off (and its DDB/watermark back to the firmware's zero), then its GGTT window goes
 		cursorPark(true);
 		wr(CUR_WM(fPipe, 0), 0); wr(CUR_BUF_CFG(fPipe), 0); wr(CURBASE(fPipe), kCurGgtt);
@@ -4008,14 +4037,16 @@ void IntelXeFramebuffer::probeEdid()
 	uint32_t port = (rd(TRANS_DDI_FUNC_CTL(fPipe)) >> 27) & 0xF;   // 1 + enum port (A 0, B 1, TC1 3 ...)
 	int first = port == 1 ? 0 : port == 2 ? 1 : (port >= 4 && port <= 7) ? (int)port - 2 : -1;
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
-	fHpdPin = port == 1 ? 1u << 16 : port == 2 ? 1u << 17 : (port >= 4 && port <= 7) ? 1u << (24 + port - 4) : 0;
-	for (int k = -1; k < 6; k++) {
+	fHpdPin = fIsLnl ? 0 : (port == 1 ? 1u << 16 : port == 2 ? 1u << 17 : (port >= 4 && port <= 7) ? 1u << (24 + port - 4) : 0);
+	const int maxScan = fIsLnl ? 0 : 6;   // LNL: only probe the adopted eDP DDI A/B AUX (never touch BMG TC AUX 0x16f210..)
+	for (int k = -1; k < maxScan; k++) {
 		int a = k < 0 ? first : k;
 		if (a < 0 || (k >= 0 && a == first)) continue;
+		if (fIsLnl && a >= 2) continue;
 		uint32_t ctl = kAuxCtl[a], before = rd(ctl);
-		if (!(before & AUX_POWER_REQUEST)) { wr(ctl, before | AUX_POWER_REQUEST); IODelay(1200); }   // 600 us + margin
+		if (!fIsLnl && !(before & AUX_POWER_REQUEST)) { wr(ctl, before | AUX_POWER_REQUEST); IODelay(1200); }   // 600 us + margin
 		bool ok = readEdid(ctl);
-		if (!(before & AUX_POWER_REQUEST)) wr(ctl, rd(ctl) & ~AUX_POWER_REQUEST);
+		if (!fIsLnl && !(before & AUX_POWER_REQUEST)) wr(ctl, rd(ctl) & ~AUX_POWER_REQUEST);
 		if (ok) {
 			char name[14] = "";
 			for (int d = 54; d <= 108; d += 18)   // the monitor-name descriptor (tag 0xFC)
