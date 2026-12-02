@@ -1774,7 +1774,7 @@ static unsigned long long g_scanout_copies, g_scanout_binds;
 static bool nvmtl_scanout_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SCANOUT"); const bool ws = getprogname() && !strcmp(getprogname(), "WindowServer");
-        on = !(e && e[0] == '0') && ws && nvmtl_vk_vendor() == 0x8086;
+        on = !(e && e[0] == '0') && ws && nvmtl_vk_vendor() == 0x8086 && !nvmtl_vk_is_integrated();
         if (ws) nvlog("scan-out buffers: %s (NVMTL_SCANOUT=%s)", on ? "bound while NMXAccel flips (debug.nmxaccel_flip)" : "off", e ? e : "unset"); }
     return on;
 }
