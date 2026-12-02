@@ -3,6 +3,15 @@ name: Build IntelXe.kext (LNL)
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'GitHub Actions macOS runner label'
+        required: false
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-14
       debug:
         description: 'Build IntelXe.kext with --debug (-O0, INTELXE_DEBUG=1)'
         required: false
@@ -18,7 +27,7 @@ on:
 
 jobs:
   build-intelxe:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     steps:
       - name: Checkout driver repository
         uses: actions/checkout@v4
