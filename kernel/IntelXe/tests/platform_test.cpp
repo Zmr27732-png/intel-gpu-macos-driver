@@ -215,8 +215,9 @@ int main() {
 			l->gscMajor, l->gscMinor);
 		CHECK(same(l->dmcFw, "i915/xe2lpd_dmc.bin"), "LNL DMC %s", l->dmcFw);
 		CHECK(l->wa15015404425, "LNL: Wa_15015404425 (xe_device_wa_oob.rules PLATFORM(LUNARLAKE))");
-		CHECK(!l->supported && !l->testerBootArg && l->missing && !l->wa14022085890 && l->energySource == XE_ENERGY_NONE,
-			"LNL refused at start, no tester boot-arg, no BMG workaround or energy source");
+		CHECK(!l->supported && same(l->testerBootArg, "intelxe_allow_lnl") && l->missing && !l->wa14022085890 &&
+			l->energySource == XE_ENERGY_NONE,
+			"LNL refused by default, tester boot-arg -intelxe_allow_lnl, no BMG workaround or energy source");
 	}
 	// The GSC file is named by the compatibility major (xe_uc_fw.c fw_filename_gsc: "_" __stringify(b)), not the project
 	// version: i915/mtl_gsc_1.bin, xe/lnl_gsc_1.bin, xe/ptl_gsc_1.bin (linux-firmware has those names)
@@ -338,17 +339,17 @@ int main() {
 		CHECK(mgr.reserve(0, gopBytes), "reserve GOP FB");
 		CHECK(!mgr.reserve(0x1000, 0x1000), "overlapping reserve refused");
 		CHECK(!mgr.reserve(120ull << 20, 0x1000), "out-of-range reserve refused");
-		// Allocate 4 MB GSC BO aligned to 4 MB: must land past GOP at 24 MB
+		// Allocate 4 MB GSC BO aligned to 4 MB: 2880x1800x4 = 19.775 MiB (0x13c6800), so 4 MB aligned lands at 20 MB
 		uint64_t off1 = 0, gpu1 = 0, io1 = 0;
 		CHECK(mgr.alloc(4ull << 20, 4ull << 20, &off1, &gpu1, &io1), "alloc 4 MB aligned");
-		CHECK(off1 == (24ull << 20) && gpu1 == st.gpuBase + off1 && io1 == st.ioBase + off1,
+		CHECK(off1 == (20ull << 20) && gpu1 == st.gpuBase + off1 && io1 == st.ioBase + off1,
 			"4 MB aligned past GOP: off 0x%llx", (unsigned long long)off1);
-		// Allocate 64 KB: fits in the gap between rounded GOP (20.25 MB = 0x13c9000) and 24 MB
+		// Allocate 64 KB: fits in the gap between rounded GOP (0x13c7000) and 20 MB (0x1400000)
 		uint64_t off2 = 0;
 		CHECK(mgr.alloc(64ull << 10, 64ull << 10, &off2), "alloc 64 KB in gap");
 		CHECK(off2 >= gopBytes && off2 + (64ull << 10) <= off1 && (off2 & 0xffffull) == 0, "gap placement");
 		// Exhaustion check
-		CHECK(!mgr.alloc(100ull << 20, 0x1000, nullptr), "100 MB does not fit after 28 MB");
+		CHECK(!mgr.alloc(100ull << 20, 0x1000, nullptr), "100 MB does not fit after 24 MB");
 		CHECK(mgr.free(off1) && !mgr.free(off1), "free once");
 		CHECK(mgr.alloc(90ull << 20, 4ull << 20, &off1), "90 MB fits after freeing GSC slot");
 		CHECK(mgr.free(off1) && mgr.free(off2) && mgr.free(0) && mgr.usedBytes() == 0, "all freed");
