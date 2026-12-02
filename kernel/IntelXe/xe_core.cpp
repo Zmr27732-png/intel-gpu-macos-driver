@@ -1160,7 +1160,10 @@ void IntelXe::slpcSet(uint32_t id, uint32_t value) {
 static XeSlpcBoost gBoost;
 static uint32_t gSlpcRpn, gSlpcRp0, gSlpcRpe;
 static thread_call_t gBoostCall;
-static XeSlpcBounds slpcBounds() { return {gSlpcRpn, gSlpcRp0, gSlpcMin, gSlpcMax}; }
+static XeSlpcBounds slpcBounds() {
+	return {gSlpcRpn, gSlpcRp0, gSlpcMin, gSlpcMax,
+		(gXePlat && !gXePlat->isDgfx) ? gSlpcRpn : kXeSlpcDefaultMinMhz};
+}
 
 // What readers see of the above (xeSlpcBoostRead, xeSlpcRangeRead, the stats): a copy every change publishes under
 // gSlpcSnapLock, a leaf. The changes all run under gDevLock (slpcParams, the lease's write and timer, the sleep, the
@@ -9099,6 +9102,7 @@ int xeResume() {
 // writes, the CPU through BAR2), held by a kernel BO until freed; zeroed by the copy engine if asked (waited for).
 int xeDispVramAlloc(uint64_t size, uint32_t flags, uint64_t *dpa, void **cookie) {
 	if (!gDev->up) return ENXIO;
+	if (gXePlat && !gXePlat->hasVram) return ENOTSUP;
 	if (!size || size > (1ull << 30)) return EINVAL;
 	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	if (!bo) return ENOMEM;
