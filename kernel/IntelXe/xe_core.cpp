@@ -9102,7 +9102,7 @@ int xeResume() {
 // writes, the CPU through BAR2), held by a kernel BO until freed; zeroed by the copy engine if asked (waited for).
 int xeDispVramAlloc(uint64_t size, uint32_t flags, uint64_t *dpa, void **cookie) {
 	if (!gDev->up) return ENXIO;
-	if (gXePlat && !gXePlat->hasVram) return ENOTSUP;
+	if (gXePlat && !gXePlat->isDgfx) return ENOTSUP;
 	if (!size || size > (1ull << 30)) return EINVAL;
 	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	if (!bo) return ENOMEM;
