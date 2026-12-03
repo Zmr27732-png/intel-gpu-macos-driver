@@ -187,7 +187,9 @@ struct HpmState {
 	HpmCpu cpu[MaxCpus];
 };
 static HpmState state;
-static IOMemoryMap *mchMap;
+static IOMemoryMap *mchMap, *thermMap;
+static uint64_t mchPhys, thermPhys;
+static uint16_t thermDid, thermCmd;
 
 static void sampleOne(void *) {
 	const int c = cpuNumber();
@@ -205,21 +207,108 @@ static void sampleOne(void *) {
 static void mapMchbar() {
 	OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"));
 	if (!it) return;
-	uint64_t mch = 0;
+	uint64_t mch = 0, therm = 0;
 	while (auto *o = it->getNextObject()) {
 		auto *d = OSDynamicCast(IOPCIDevice, o);
-		if (d && !d->getBusNumber() && !d->getDeviceNumber() && !d->getFunctionNumber()) {
+		if (!d || d->getBusNumber() != 0) continue;
+		const uint8_t dev = d->getDeviceNumber(), fn = d->getFunctionNumber();
+		if (dev == 0 && fn == 0) {
 			const uint64_t v = ((uint64_t)d->configRead32(0x4C) << 32) | d->configRead32(0x48);
 			if (v & 1) mch = v & 0x7FFFFE0000ULL;
-			break;
+		} else if (dev == 4 && fn == 0) {
+			const uint16_t vid = d->configRead16(0x00);
+			if (vid == 0x8086) {
+				thermDid = d->configRead16(0x02);
+				thermCmd = d->configRead16(0x04);
+				const uint32_t lo = d->configRead32(0x10), hi = d->configRead32(0x14);
+				if (lo != 0xffffffffU && !(lo & 1U)) {
+					const uint64_t base = ((lo & 6U) == 4U) ? (((uint64_t)hi << 32) | (lo & ~0xFULL)) : (uint64_t)(lo & ~0xFULL);
+					if (base && (thermCmd & 2U)) therm = base;
+				}
+			}
 		}
 	}
 	it->release();
-	if (!mch) return;
-	if (auto *md = IOMemoryDescriptor::withPhysicalAddress(mch + 0x5000, 0x1000, kIODirectionIn)) {
-		mchMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
-		md->release();
+	mchPhys = mch;
+	thermPhys = therm;
+	if (mch) {
+		if (auto *md = IOMemoryDescriptor::withPhysicalAddress(mch + 0x5000, 0x1000, kIODirectionIn)) {
+			mchMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+			md->release();
+		}
 	}
+	if (therm) {
+		if (auto *md = IOMemoryDescriptor::withPhysicalAddress(therm + 0x5000, 0x1000, kIODirectionIn)) {
+			thermMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+			md->release();
+		}
+	}
+}
+
+static inline uint64_t mmioRd64(IOMemoryMap *m, uint32_t off) {
+	auto *p = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + off);
+	const uint32_t lo = p[0], hi = p[1];
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static inline uint32_t toMw(uint64_t raw, uint32_t pshift) {
+	return (uint32_t)((raw * 1000ULL) >> pshift);
+}
+
+static int limitsHandler SYSCTL_HANDLER_ARGS {
+	if (!rendezvous || !cpuNumber || !rdmsrCarefully) return ENODEV;
+	char buf[1536];
+	size_t n = 0;
+	auto add = [&](int k) { if (k > 0) n = n + (size_t)k < sizeof(buf) ? n + (size_t)k : sizeof(buf) - 1; };
+	uint64_t unit = 0, pl4 = 0, pkg = 0, info = 0, psys = 0, coreR = 0, gfxR = 0, ringR = 0;
+	const bool okUnit = rdmsrSafe(0x606, unit);
+	const bool okPl4  = rdmsrSafe(0x601, pl4);
+	const bool okPkg  = rdmsrSafe(0x610, pkg);
+	const bool okInfo = rdmsrSafe(0x614, info);
+	const bool okPsys = rdmsrSafe(0x65C, psys);
+	const bool okCore = rdmsrSafe(0x64F, coreR);
+	const bool okGfx  = rdmsrSafe(0x6B0, gfxR);
+	const bool okRing = rdmsrSafe(0x6B1, ringR);
+	const uint32_t pshift = okUnit ? (uint32_t)(unit & 0xFU) : 3U;
+	add(snprintf(buf + n, sizeof(buf) - n, "model 0x%02X raplUnit=0x%016llx (pshift=%u, 1/%u W)\n",
+		cpuModel, (unsigned long long)unit, pshift, 1U << pshift));
+	const uint32_t pl4Mw = toMw(pl4 & 0x1FFFULL, pshift);
+	add(snprintf(buf + n, sizeof(buf) - n, "MSR 0x601 (PL4)  ok=%d raw=0x%016llx -> %u.%03u W (lock=%u)\n",
+		(int)okPl4, (unsigned long long)pl4, pl4Mw / 1000U, pl4Mw % 1000U, (unsigned)((pl4 >> 31) & 1U)));
+	const uint32_t p1 = toMw(pkg & 0x7FFFULL, pshift), p2 = toMw((pkg >> 32) & 0x7FFFULL, pshift);
+	add(snprintf(buf + n, sizeof(buf) - n, "MSR 0x610 (PKG)  ok=%d raw=0x%016llx -> PL1 %u.%03u W (%s) PL2 %u.%03u W (%s) lock=%u\n",
+		(int)okPkg, (unsigned long long)pkg, p1 / 1000U, p1 % 1000U, (pkg >> 15) & 1U ? "on" : "off",
+		p2 / 1000U, p2 % 1000U, (pkg >> 47) & 1U ? "on" : "off", (unsigned)((pkg >> 63) & 1U)));
+	const uint32_t tdp = toMw(info & 0x7FFFULL, pshift), pmin = toMw((info >> 16) & 0x7FFFULL, pshift), pmax = toMw((info >> 32) & 0x7FFFULL, pshift);
+	add(snprintf(buf + n, sizeof(buf) - n, "MSR 0x614 (INFO) ok=%d raw=0x%016llx -> TDP %u.%03u W min %u.%03u W max %u.%03u W\n",
+		(int)okInfo, (unsigned long long)info, tdp / 1000U, tdp % 1000U, pmin / 1000U, pmin % 1000U, pmax / 1000U, pmax % 1000U));
+	const uint32_t s1 = toMw(psys & 0x7FFFULL, pshift), s2 = toMw((psys >> 32) & 0x7FFFULL, pshift);
+	add(snprintf(buf + n, sizeof(buf) - n, "MSR 0x65C (PSYS) ok=%d raw=0x%016llx -> PL1 %u.%03u W (%s) PL2 %u.%03u W (%s) lock=%u\n",
+		(int)okPsys, (unsigned long long)psys, s1 / 1000U, s1 % 1000U, (psys >> 15) & 1U ? "on" : "off",
+		s2 / 1000U, s2 % 1000U, (psys >> 47) & 1U ? "on" : "off", (unsigned)((psys >> 63) & 1U)));
+	add(snprintf(buf + n, sizeof(buf) - n, "MSR 0x64F (CORE) ok=%d raw=0x%016llx | 0x6B0 (GFX) ok=%d raw=0x%016llx | 0x6B1 (RING) ok=%d raw=0x%016llx\n",
+		(int)okCore, (unsigned long long)coreR, (int)okGfx, (unsigned long long)gfxR, (int)okRing, (unsigned long long)ringR));
+	if (mchMap) {
+		const uint64_t rA0 = mmioRd64(mchMap, 0x9A0), r30 = mmioRd64(mchMap, 0x930), r98 = mmioRd64(mchMap, 0x998), rC0 = mmioRd64(mchMap, 0x9C0);
+		add(snprintf(buf + n, sizeof(buf) - n, "MCHBAR (00:00.0) phys=0x%llx 59A0=0x%016llx 5930=0x%016llx 5998=0x%016llx 59C0=0x%016llx\n",
+			(unsigned long long)mchPhys, (unsigned long long)rA0, (unsigned long long)r30, (unsigned long long)r98, (unsigned long long)rC0));
+	} else {
+		add(snprintf(buf + n, sizeof(buf) - n, "MCHBAR (00:00.0) phys=0x%llx (unmapped)\n", (unsigned long long)mchPhys));
+	}
+	if (thermMap) {
+		const uint64_t rA0 = mmioRd64(thermMap, 0x9A0), r30 = mmioRd64(thermMap, 0x930), r98 = mmioRd64(thermMap, 0x998), rC0 = mmioRd64(thermMap, 0x9C0);
+		const uint32_t tp1 = toMw(rA0 & 0x7FFFULL, pshift), tp2 = toMw((rA0 >> 32) & 0x7FFFULL, pshift);
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) did=0x%04x cmd=0x%04x phys=0x%llx 59A0=0x%016llx (PL1 %u.%03u W %s, PL2 %u.%03u W %s, lock=%u)\n",
+			thermDid, thermCmd, (unsigned long long)thermPhys, (unsigned long long)rA0,
+			tp1 / 1000U, tp1 % 1000U, (rA0 >> 15) & 1U ? "on" : "off",
+			tp2 / 1000U, tp2 % 1000U, (rA0 >> 47) & 1U ? "on" : "off", (unsigned)((rA0 >> 63) & 1U)));
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) 5930=0x%016llx 5998=0x%016llx 59C0=0x%016llx 58E0=0x%016llx\n",
+			(unsigned long long)r30, (unsigned long long)r98, (unsigned long long)rC0, (unsigned long long)mmioRd64(thermMap, 0x8E0)));
+	} else {
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) did=0x%04x cmd=0x%04x phys=0x%llx (unmapped)\n",
+			thermDid, thermCmd, (unsigned long long)thermPhys));
+	}
+	return SYSCTL_OUT(req, buf, n + 1);
 }
 
 static int stateHandler SYSCTL_HANDLER_ARGS {
@@ -242,8 +331,10 @@ static int stateHandler SYSCTL_HANDLER_ARGS {
 	state.turboRatioCores = rdmsrOrZero(0x1AE);
 	state.platformInfo = rdmsrOrZero(0xCE);
 	if (mchMap) {
-		auto *p = reinterpret_cast<volatile uint32_t *>(mchMap->getVirtualAddress() + 0x9A0);
-		state.mchPowerLimit = ((uint64_t)p[1] << 32) | p[0];
+		state.mchPowerLimit = mmioRd64(mchMap, 0x9A0);
+	}
+	if (!state.mchPowerLimit && thermMap) {
+		state.mchPowerLimit = mmioRd64(thermMap, 0x9A0);
 	}
 	return SYSCTL_OUT(req, &state, sizeof(state));
 }
@@ -260,6 +351,7 @@ static int eetHandler SYSCTL_HANDLER_ARGS {
 
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, stateHandler, "S", "MSR sample");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, limits, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, limitsHandler, "A", "read-only RAPL/PL4/MMIO power limit diagnostics");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, hwp, CTLFLAG_RW, &hwpOn, 0, "convert XCPM ratios to HWP units (P-cores; on Arrow Lake E-cores too)");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, autonomous, CTLFLAG_RW, &autonomous, 0, "1 = desired 0, the hardware picks the clock");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, epp, CTLFLAG_RW, &eppOverride, 0, "EPP override, -1 keeps XCPM's");
@@ -337,6 +429,7 @@ PluginConfiguration ADDPR(config) {
 			return;
 		}
 		sysctl_register_oid(&sysctl__debug_hybridpm_state);
+		sysctl_register_oid(&sysctl__debug_hybridpm_limits);
 		lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) { processKernel(patcher); });
 	}
 };
