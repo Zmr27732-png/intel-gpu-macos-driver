@@ -2728,7 +2728,7 @@ int nvmtl_vk_anv_vram(void)
     static int prereq = -1, on, said = -1;
     static uint64_t next;
     static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
-    if (!g_dev || g_integrated) return 0;
+    if (!g_dev) return 0;
     if (prereq < 0) {
         /* no VK_KHR_external_memory_fd needed: ANV on macOS exposes no fd sharing, but its vkAllocateMemory still takes the
            VkImportMemoryFdInfoKHR that carries the staged request (Mesa 0014) */

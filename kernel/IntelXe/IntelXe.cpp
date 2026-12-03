@@ -441,6 +441,7 @@ void IntelXe::sensorsSampleLocked(XeSensorsSample *x)
 	const uint32_t vramTemp = (gXePlat && gXePlat->isDgfx) ? rd(BMG_VRAM_TEMPERATURE) : 0;
 	xeSensorsSetRegs(*x, rd(0xc60), rd(0xa008), rd(0x138000), pkgTemp, vramTemp);
 	if (x->s.state != INTELXE_SENSORS_OK) return;
+	xeSensorsSetThrottle(*x, rd(0x1381a8));
 	engActSample(&x->s);
 	uint32_t rpe = 0, min = 0, max = 0;
 	xeSlpcRangeRead(&rpe, &min, &max);
@@ -478,6 +479,14 @@ int IntelXe::sensorsString(char *buf, size_t len)
 	XeSensorsSample x;
 	sensorsSample(&x);
 	return xeSensorsText(buf, len, x);
+}
+bool IntelXe::throttleRead(uint32_t *out)
+{
+	IOLockLock(gDevLock);
+	const bool ok = bar0 && !suspended;
+	if (ok && out) *out = rd(0x1381a8);
+	IOLockUnlock(gDevLock);
+	return ok;
 }
 // xe_vsec.c:143-174 xe_pmt_telem_read for 8 bytes: the GUID names the telemetry region and the offset in the window
 // (xe_guid_decode, xe_pmt.h), the SoC re-mapper shows that region (xe_soc_remapper_set_telem_region: rmw of
@@ -845,6 +854,23 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 	dumpText(b, kLen, &n, "vram", t, k > 0 ? (size_t)(k < 16383 ? k : 16383) : 0);
 	k = xeSurfVramStats(t, 2048);
 	dumpText(b, kLen, &n, "surfvram", t, k > 0 ? (size_t)(k < 2047 ? k : 2047) : 0);
+	{
+		extern int xeFlatCcsDiag(char *out, size_t len);
+		size_t hn = 0;
+		uint32_t thr = 0;
+		if (gDev && gDev->throttleRead(&thr)) {
+			char tb[160];
+			xeThrottleText(tb, sizeof tb, thr);
+			const int m = snprintf(t + hn, 1024 - hn, "GT0_PERF_LIMIT_REASONS (0x1381a8): %s\n", tb);
+			if (m > 0) hn += (size_t)m < 1024 - hn ? (size_t)m : 1023 - hn;
+		} else {
+			const int m = snprintf(t + hn, 1024 - hn, "GT0_PERF_LIMIT_REASONS (0x1381a8): unavailable\n");
+			if (m > 0) hn += (size_t)m < 1024 - hn ? (size_t)m : 1023 - hn;
+		}
+		const int fc = xeFlatCcsDiag(t + hn, 1024 - hn);
+		if (fc > 0) hn += (size_t)fc < 1024 - hn ? (size_t)fc : 1023 - hn;
+		dumpText(b, kLen, &n, "hw_diag", t, hn);
+	}
 	k = xePurgeStats(t, 1024);   // rb7r
 	dumpText(b, kLen, &n, "purge", t, k > 0 ? (size_t)(k < 1023 ? k : 1023) : 0);
 	k = xeSurfVramList(t, 16384);   // rb7q (the dump is 32 KB: the tail of a long ring may be cut)
