@@ -52,6 +52,10 @@
 #include "xe_slpcboost.h"   // slpcboost: debug.intelxe.slpc_boost, the ten-second floor lease
 #include "xe_engact.h"      // engact: the GuC's engine activity statistics (sensors_raw v2)
 #include "xe_barrevoke.h"   // bar_revoke: CPU-mapped BOs leave the BAR window, their mappings redirected
+#include "xe_flatccs.h"     // lnl M4: system-memory flat CCS eligibility and XY_CTRL_SURF_COPY_BLT encoding
+
+static_assert(kXeCpuCachingWb == DRM_XE_GEM_CPU_CACHING_WB && kXeCpuCachingWc == DRM_XE_GEM_CPU_CACHING_WC,
+	"xe_flatccs.h caching enum mismatch");
 
 static IOLock *gResLock, *gSchedLock, *gClientsLock, *gTlbLock, *gWaitLock;
 static IOLock *gFaultLock;   // rb7j: gFaultVms, every XeVm::faults, gFaultRing (taken alone, never with another lock)
@@ -168,6 +172,18 @@ static int scratchInit();
 static int recordGolden();
 static void vramClearInit();
 static void migQueueInit();
+static int sysCcsClear(XeBo *bo);
+
+// lnl M4: system-memory flat CCS kill switch / runtime mode (debug.intelxe.sys_flat_ccs):
+//   0 = off (no CCS clears, compressed PAT binds refused on integrated GPUs)
+//   1 = kernel ready (clears WC !noComp sysmem BOs at GEM_CREATE; opt-in via NVMTL_IGPU_CCS=1) [default]
+//   2 = live runtime opt-in for WindowServer and apps when NVMTL_IGPU_CCS is unset
+int gSysFlatCcs = 1;
+static bool gSysCcsOk;
+static struct {
+	uint32_t clears, clearFails, compBinds, compRefused, tlbWaits, maxUs;
+	uint64_t clearBytes, us;
+} gSysCcsSt;
 
 // VRAM for BOs: two buddies (xe_vram.cpp), the CPU-visible window [vramUserStart, vramVisible) and the rest
 // [vramVisible, vramEnd); gResLock. Below vramUserStart: firmware framebuffer, IntelXeFB's cursor image (DPA 0x1F00000 -
@@ -303,6 +319,8 @@ struct XeBo {
 	bool compBound;             // sticky: bound with a compressed PAT at least once, so its VRAM may hold compressed data
 	                            // (copies out of it read through the compressed identity map: kIdentCompVa)
 	bool compWarned;
+	bool ccsCleared;            // lnl M4: system-memory flat CCS metadata cleared via XY_CTRL_SURF_COPY_BLT
+	uint32_t ccsTlbSeq;         // async migrate-VM TLB invalidation seqno from sysCcsClear (awaited in boPut if pending)
 	bool noMove;                // its binding records could not be split (no memory): they do not describe its PTEs exactly
 	uint32_t pmGen;             // suspend: saved in this round already
 	uint64_t pmVa;              // suspend: its backup's address in the migrate VM
@@ -636,6 +654,7 @@ static void seqnoSet(uint32_t slot, uint32_t v) {
 }
 
 static bool tlbSeqDone(uint32_t seq);
+static bool tlbWait(XeClientState *c, uint32_t seq);
 // rb8f: the out-fence records of queued VM_BIND calls (xe_bindq.h; bindJobQueue, bindRun)
 static XeBjRec gBjTab[kXeBjMax];
 static bool fenceSignaled(const XeFence &f) {
@@ -721,6 +740,10 @@ static void boPut(XeBo *bo) {
 	if (bo->purgeTrack && bo->purgeState == 1) OSDecrementAtomic(&gDontneedBos);   // rb7r: freed while DONTNEED
 	if (bo->exported) OSDecrementAtomic(&gExportedBoLive);   // rb7t (debug.intelxe.fd_stats)
 	if (bo->vram) vramFree(bo);
+	if (bo->ccsTlbSeq && gDev && gDev->up && !tlbSeqDone(bo->ccsTlbSeq)) {
+		gSysCcsSt.tlbWaits++;
+		tlbWait(nullptr, bo->ccsTlbSeq);
+	}
 	if (bo->sys) OSAddAtomic64(-(SInt64)bo->size, const_cast<SInt64 *>(&gSysUsed));
 	bo->dma.unmap();   // the GPU is done with it: its last binding's invalidation has completed
 	OSSafeReleaseNULL(bo->revokeKeep[0]);   // barwin2: the mapping is gone (it held the BO)
@@ -1666,8 +1689,15 @@ static bool gFlatCcsValid, gHasFlatCcs;
 
 int xeFlatCcsDiag(char *out, size_t len) {
 	if (!gFlatCcsValid) return snprintf(out, len, "XE2_FLAT_CCS_BASE_RANGE (0x8800/0x8804): not sampled\n");
-	return snprintf(out, len, "XE2_FLAT_CCS_BASE_RANGE: lower 0x%08x upper 0x%08x (XE2_FLAT_CCS_ENABLE=%u, %s)\n",
-		gFlatCcsLo, gFlatCcsHi, gFlatCcsLo & 1u, gHasFlatCcs ? "enabled" : "DISABLED");
+	return snprintf(out, len,
+		"XE2_FLAT_CCS_BASE_RANGE: lower 0x%08x upper 0x%08x (XE2_FLAT_CCS_ENABLE=%u, %s)\n"
+		"sys_flat_ccs: mode %d, self-test %s, clears %u (%llu KB, mean %llu us, max %u us, fails %u), "
+		"comp binds %u (refused %u), put tlb waits %u\n",
+		gFlatCcsLo, gFlatCcsHi, gFlatCcsLo & 1u, gHasFlatCcs ? "enabled" : "DISABLED",
+		gSysFlatCcs, gSysCcsOk ? "PASS" : "off/fail",
+		gSysCcsSt.clears, (unsigned long long)(gSysCcsSt.clearBytes >> 10),
+		(unsigned long long)(gSysCcsSt.clears ? gSysCcsSt.us / gSysCcsSt.clears : 0),
+		gSysCcsSt.maxUs, gSysCcsSt.clearFails, gSysCcsSt.compBinds, gSysCcsSt.compRefused, gSysCcsSt.tlbWaits);
 }
 
 uint64_t IntelXe::vramUsableEnd() {
@@ -3620,7 +3650,7 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 // MI_STORE_DATA_IMM of one qword to the PPGTT address (emit_store_imm_ppgtt_posted). The seqno store and
 // MI_USER_INTERRUPT come after it, so a waiter woken by the interrupt (WAIT_USER_FENCE) reads the value.
 static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, uint32_t seq, uint32_t jt, uint32_t *dw,
-	uint32_t n, const XeUfence *uf = nullptr, uint32_t postG = 0) {
+	uint32_t n, const XeUfence *uf = nullptr, uint32_t postG = 0, uint32_t extraFlush = 0) {
 	auto post = [&] {   // rb8e: MI_BATCH_BUFFER_START, first level, GGTT (as the armed slot's jump to the stub)
 		dw[n++] = MI_INSTR(0x31) | 1;
 		dw[n++] = postG;
@@ -3662,7 +3692,7 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 			dw[n++] = 0;
 			ufence();
 		}
-		dw[n++] = MI_INSTR(0x26) | 1u << 14 | 2;  // MI_FLUSH_DW, OP_STOREDW, IMM_DW
+		dw[n++] = MI_INSTR(0x26) | 1u << 14 | 2 | extraFlush;  // MI_FLUSH_DW, OP_STOREDW, IMM_DW (+ MI_FLUSH_DW_CCS)
 		dw[n++] = seqAddr | 1u << 2;
 		dw[n++] = 0;
 		dw[n++] = seq;
@@ -3674,10 +3704,10 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 }
 
 static uint32_t jobDwords(const XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_t nInl, uint32_t seq, bool flush,
-	uint32_t *dw, const XeUfence *uf = nullptr, uint32_t tlbWait = 0) {
+	uint32_t *dw, const XeUfence *uf = nullptr, uint32_t tlbWait = 0, uint32_t extraFlush = 0) {
 	const uint32_t jt = jobTimeAddr(q);
 	uint32_t n = jobPre(q, batch, seq, flush, jt, dw, 0, tlbWait);
-	n = jobPost(q, inl, nInl, seq, jt, dw, n, uf);
+	n = jobPost(q, inl, nInl, seq, jt, dw, n, uf, 0, extraFlush);
 	if (n & 1) dw[n++] = MI_NOOP;
 	return n;
 }
@@ -4105,14 +4135,14 @@ int xeDirectSet(int on) {
 // here: queueExec took the queue out of direct mode first.
 // tlbinring: tlbWait, nonzero: the job waits in the ring until the TLB word reaches it (queueExec, xe_tlbinring.h).
 static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_t nInl, uint32_t seq, uint32_t *dw,
-	const XeUfence *uf = nullptr, uint32_t tlbWait = 0) {
+	const XeUfence *uf = nullptr, uint32_t tlbWait = 0, uint32_t extraFlush = 0) {
 	if (gDsQ) {   // debug.intelxe.direct: a queue is armed
 		if (gDsQ == q) return dsSubmit(q, batch, seq, uf, tlbWait);
 		dsContend(q);
 	}
 	const uint32_t gen = q->vm->ptGen;
 	const bool flush = tlbFlushDue(q, gen);
-	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait);
+	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait, extraFlush);
 	if (!ringRoom(q, n)) return false;
 	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq);
 	if (flush) {
@@ -4178,18 +4208,19 @@ static void queueBan(XeQueue *q) {
 
 // A kernel job without in-fences (golden contexts, VRAM clears, whose commands go in the ring: inl): waits for ring
 // space if needed.
-static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uint32_t *inl = nullptr, uint32_t nInl = 0) {
+static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uint32_t *inl = nullptr, uint32_t nInl = 0,
+	uint32_t extraFlush = 0) {
 	int err = 0;
 	const uint32_t cap = 64 + nInl;
 	auto *dw = static_cast<uint32_t *>(IOMalloc(cap * 4));
 	if (!dw) return ENOMEM;
 	IOLockLock(gSchedLock);
 	const uint32_t seq = q->seqno + 1;
-	if (!queueEmitEx(q, batch, inl, nInl, seq, dw)) {
+	if (!queueEmitEx(q, batch, inl, nInl, seq, dw, nullptr, 0, extraFlush)) {
 		IOLockUnlock(gSchedLock);
 		err = waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitRing, [&] { return ringRoom(q, cap); }) ? EBUSY : 0;
 		IOLockLock(gSchedLock);
-		if (!err && !queueEmitEx(q, batch, inl, nInl, seq, dw)) err = EBUSY;
+		if (!err && !queueEmitEx(q, batch, inl, nInl, seq, dw, nullptr, 0, extraFlush)) err = EBUSY;
 	}
 	IOFree(dw, cap * 4);
 	if (!err) {
@@ -5244,7 +5275,21 @@ static constexpr uint16_t kPatCompUC = 12;
 static uint64_t identRead(bool comp, uint64_t dpa) { return (comp ? kIdentCompVa : kIdentVa) + dpa; }
 static constexpr uint16_t kPatUC = 3;              // Xe2 PAT 3: uncached
 
-static IOLock *gMoveLock;   // the migrate VM's kMoveVa window (boMoveSys)
+static IOLock *gMoveLock;     // the migrate VM's kMoveVa window (boMoveSys)
+static IOLock *gMigPtLock;    // serializes vmMap/vmUnmap mutations on gMigVm->top across concurrent migrate windows
+static IOLock *gCcsClearLock; // serializes the kCcsClearVa window for LNL system-memory flat-CCS clears
+static constexpr uint64_t kCcsZeroVa = 6ull << 40;    // 6 TB: permanent 16 KB zeroed direct source for XY_CTRL_SURF_COPY_BLT
+static constexpr uint64_t kCcsClearVa = 7ull << 40;   // 7 TB: temporary PAT 12 window onto a new WC system BO's pages
+static IOBufferMemoryDescriptor *gCcsZeroSys;
+static DmaMap gCcsZeroDma;
+
+// A copy/clear in a migrate-VM window (kMoveVa, kSurfVa, kCcsClearVa) whose job did not complete in time may still run,
+// until the kernel job watchdog resets the GT. Its memory and window stay mapped, and the next user waits for it first.
+static XeFence gMigLate = {0, ~0u, 0, 0};
+static bool migLateDone() {
+	return fenceSignaled(gMigLate) ||
+		!waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitMigrate, [] { return fenceSignaled(gMigLate); });
+}
 
 // rb8c: a window of the migrate VM (kMoveVa, kSurfVa, kSurfTiledVa) unmapped after its copy completed: the PTE writes out
 // (xe_device_wmb), the next migrate job invalidates in its ring, and the window's page tables go once a ranged
@@ -5293,6 +5338,8 @@ static bool migWindowAwait(uint32_t seq, uint32_t kind) {
 }
 static int migrateInit() {
 	if (!gMoveLock) gMoveLock = IOLockAlloc();
+	if (!gMigPtLock) gMigPtLock = IOLockAlloc();
+	if (!gCcsClearLock) gCcsClearLock = IOLockAlloc();
 	if (gMigVm) return 0;
 	XeVm *vm = vmCreate(0xffff1);
 	if (!vm) return ENOMEM;
@@ -5382,17 +5429,203 @@ static void vramClearInit() {
 		0x20000 / 8, gClearOk ? "BOs beyond the BAR window ON, clears on the copy engine" : "window only, CPU clears");
 }
 
+// lnl M4: Clear hidden flat-CCS metadata for a new WC system-memory BO via XY_CTRL_SURF_COPY_BLT (direct kCcsZeroVa ->
+// indirect kCcsClearVa mapped with compressed PAT 12, followed by MI_FLUSH_DW_CCS), matching Linux xe_migrate_clear
+// (clear_only_system_ccs = true). Waits for the copy engine completion, then unmaps kCcsClearVa with an async ranged
+// TLB invalidation recorded in bo->ccsTlbSeq (awaited in boPut only if not yet done).
+static int sysCcsClear(XeBo *bo) {
+	if (!bo || bo->vram || !bo->sys || !bo->size) return EINVAL;
+	if (!gMigQ || !gMigVm || !gCcsZeroSys || !gCcsClearLock || !gMigPtLock) return ENXIO;
+	const uint64_t t0 = nowNs();
+	IOLockLock(gCcsClearLock);
+	if (!migLateDone()) {
+		IOLockUnlock(gCcsClearLock);
+		gSysCcsSt.clearFails++;
+		return EBUSY;
+	}
+	BindCtx ctx = {};
+	ctx.clear = {0, ~0u, 0, 0};
+	IOLockLock(gMigPtLock);
+	int err = vmMap(gMigVm, bo, 0, bo->size, kCcsClearVa, kPatCompUC, 0, &ctx, true);
+	IOLockUnlock(gMigPtLock);
+	const bool mapped = (err == 0);
+	bool late = false;
+	if (!err) {
+		asm volatile("sfence" : : : "memory");
+		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));   // next BCS0 job invalidates its TLB
+		static constexpr uint32_t kMax = 1500;
+		auto *cmd = static_cast<uint32_t *>(IOMalloc(kMax * 4));
+		if (!cmd) err = ENOMEM;
+		XeFence last = {0, ~0u, 0, 0};
+		uint32_t n = 0;
+		for (uint64_t off = 0; cmd && off < bo->size && !err;) {
+			const uint32_t chunk = (uint32_t)(bo->size - off > kXeCcsMaxChunkBytes ? kXeCcsMaxChunkBytes : bo->size - off);
+			const uint32_t emitted = xeEmitCopyCcsXe2(cmd + n, kCcsClearVa + off, true, kCcsZeroVa, false, chunk,
+				gXePlat->mocsUcIndex);
+			if (!emitted) { err = EINVAL; break; }
+			n += emitted;
+			off += chunk;
+			if (n + 5 > kMax || off >= bo->size) {
+				err = queueSubmitKernel(gMigQ, 0, &last, cmd, n, kXeMiFlushDwCcs);
+				n = 0;
+			}
+		}
+		if (cmd) IOFree(cmd, kMax * 4);
+		if (last.slot != ~0u &&
+			waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(last); })) {
+			err = ETIMEDOUT;
+			late = true;
+			boGet(bo);   // keep pages and DMA mapping alive while the timed-out job may still touch them
+			gMigLate = last;
+			g2hLog("sys flat-CCS clear of %llu KB did not complete within 2 s: its memory is kept\n", bo->size >> 10);
+		}
+	}
+	if (mapped && !late) {
+		IOLockLock(gMigPtLock);
+		vmUnmap(gMigVm, kCcsClearVa, bo->size, &ctx);
+		IOLockUnlock(gMigPtLock);
+		bo->ccsTlbSeq = migWindowSeal(&ctx, gMigVm);
+	}
+	IOLockUnlock(gCcsClearLock);
+	if (!err) {
+		bo->ccsCleared = true;
+		const uint64_t us = (nowNs() - t0) / 1000;
+		gSysCcsSt.clears++;
+		gSysCcsSt.clearBytes += bo->size;
+		gSysCcsSt.us += us;
+		if (us > gSysCcsSt.maxUs) gSysCcsSt.maxUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
+	} else {
+		gSysCcsSt.clearFails++;
+	}
+	return err;
+}
+
+// lnl M4: Set up the permanent 16 KB zeroed direct-CCS source at kCcsZeroVa and run a boot-time round-trip self-test:
+// CPU fill -> sysCcsClear (XY_CTRL_SURF_COPY_BLT + MI_FLUSH_DW_CCS) -> verify source data untouched -> MEM_COPY
+// reading through PAT 12 (compressed) into a WB buffer -> verify every qword matches. Until this passes, gSysCcsOk
+// stays false and compressed PAT binds on integrated GPUs are refused.
+static void sysCcsClearInit() {
+	if (gSysCcsOk || !gMigQ || !gMigVm || !gCcsClearLock || !gMigPtLock) return;
+	if (!gCcsZeroSys) {
+		IOBufferMemoryDescriptor *z = gDev->allocSys(kXeCcsZeroBufBytes, false);
+		if (!z) { say("sys flat-CCS init: alloc zero buffer failed\n"); return; }
+		memset(z->getBytesNoCopy(), 0, kXeCcsZeroBufBytes);
+		flushRange(z->getBytesNoCopy(), kXeCcsZeroBufBytes);
+		if (!gCcsZeroDma.map(z)) { z->release(); say("sys flat-CCS init: DMA map zero buffer failed\n"); return; }
+		XeBo zb = {};
+		zb.size = kXeCcsZeroBufBytes;
+		zb.sys = z;
+		zb.dma = gCcsZeroDma;
+		BindCtx zctx = {};
+		IOLockLock(gMigPtLock);
+		const int zerr = vmMap(gMigVm, &zb, 0, kXeCcsZeroBufBytes, kCcsZeroVa, kPatUC, 0, &zctx, true);
+		IOLockUnlock(gMigPtLock);
+		if (zerr) {
+			gCcsZeroDma.unmap();
+			z->release();
+			say("sys flat-CCS init: map kCcsZeroVa failed (%d)\n", zerr);
+			return;
+		}
+		asm volatile("sfence" : : : "memory");
+		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));
+		gCcsZeroSys = z;
+	}
+	static constexpr uint64_t kTestBytes = 0x10000;   // 64 KB
+	static constexpr uint64_t kPat = 0x1122334455667788ull;
+	XeBo src = {}, dst = {};
+	src.refs = 1; src.size = kTestBytes; src.caching = DRM_XE_GEM_CPU_CACHING_WC;
+	dst.refs = 1; dst.size = kTestBytes; dst.caching = DRM_XE_GEM_CPU_CACHING_WB;
+	src.sys = gDev->allocSys(kTestBytes, false);
+	dst.sys = gDev->allocSys(kTestBytes, false);
+	int err = (!src.sys || !dst.sys) ? ENOMEM : 0;
+	if (!err && (!src.dma.map(src.sys) || !dst.dma.map(dst.sys))) err = ENOMEM;
+	uint32_t badSrc = 0, badDst = 0;
+	bool late = false;
+	if (!err) {
+		auto *sp = static_cast<uint64_t *>(src.sys->getBytesNoCopy());
+		auto *dp = static_cast<uint64_t *>(dst.sys->getBytesNoCopy());
+		for (uint64_t i = 0; i < kTestBytes / 8; i++) { sp[i] = kPat; dp[i] = 0; }
+		flushRange(sp, kTestBytes);
+		flushRange(dp, kTestBytes);
+		err = sysCcsClear(&src);
+		if (err == ETIMEDOUT) late = true;
+		if (!err) {
+			flushRange(sp, kTestBytes);
+			for (uint64_t i = 0; i < kTestBytes / 8; i++) if (sp[i] != kPat) badSrc++;
+			// Round-trip read through compressed PAT 12 -> WB coherent dst via MEM_COPY
+			IOLockLock(gCcsClearLock);
+			BindCtx ctx = {};
+			ctx.clear = {0, ~0u, 0, 0};
+			const uint64_t srcVa = kCcsClearVa, dstVa = kCcsClearVa + (1ull << 20);
+			bool srcMapped = false, dstMapped = false;
+			IOLockLock(gMigPtLock);
+			if ((err = vmMap(gMigVm, &src, 0, kTestBytes, srcVa, kPatCompUC, 0, &ctx, true)) == 0) srcMapped = true;
+			if (!err && (err = vmMap(gMigVm, &dst, 0, kTestBytes, dstVa, 2, 0, &ctx, true)) == 0) dstMapped = true;
+			IOLockUnlock(gMigPtLock);
+			if (!err) {
+				asm volatile("sfence" : : : "memory");
+				OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));
+				const uint32_t mocs = (uint32_t)gXePlat->mocsUcIndex;
+				uint32_t cmd[10];
+				cmd[0] = (2u << 29 | 0x5au << 22) | 1u << 19 | (10 - 2);   // MEM_COPY, page mode
+				cmd[1] = (uint32_t)(kTestBytes / 256) - 1;
+				cmd[2] = (uint32_t)(kTestBytes / 0x1000) - 1;
+				cmd[3] = 0x1000 - 1;
+				cmd[4] = 0x1000 - 1;
+				cmd[5] = (uint32_t)srcVa;
+				cmd[6] = (uint32_t)(srcVa >> 32);
+				cmd[7] = (uint32_t)dstVa;
+				cmd[8] = (uint32_t)(dstVa >> 32);
+				cmd[9] = (mocs << 28) | (mocs << 3);
+				XeFence last = {0, ~0u, 0, 0};
+				err = queueSubmitKernel(gMigQ, 0, &last, cmd, 10);
+				if (!err && waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel,
+					[&] { return fenceSignaled(last); })) {
+					err = ETIMEDOUT;
+					late = true;
+					gMigLate = last;
+				}
+			}
+			if ((srcMapped || dstMapped) && !late) {
+				IOLockLock(gMigPtLock);
+				if (srcMapped) vmUnmap(gMigVm, srcVa, kTestBytes, &ctx);
+				if (dstMapped) vmUnmap(gMigVm, dstVa, kTestBytes, &ctx);
+				IOLockUnlock(gMigPtLock);
+				const uint32_t seq = migWindowSeal(&ctx, gMigVm);
+				if (seq && !tlbSeqDone(seq)) tlbWait(nullptr, seq);
+			}
+			IOLockUnlock(gCcsClearLock);
+			if (!err) {
+				flushRange(dp, kTestBytes);
+				for (uint64_t i = 0; i < kTestBytes / 8; i++) if (dp[i] != kPat) badDst++;
+			}
+		}
+	}
+	if (!late) {
+		if (src.ccsTlbSeq && !tlbSeqDone(src.ccsTlbSeq)) tlbWait(nullptr, src.ccsTlbSeq);
+		src.dma.unmap();
+		dst.dma.unmap();
+		OSSafeReleaseNULL(src.sys);
+		OSSafeReleaseNULL(dst.sys);
+	}
+	gSysCcsOk = !err && !badSrc && !badDst;
+	say("sys flat-CCS self-test (XY_CTRL_SURF_COPY_BLT + PAT 12 round-trip): err %d, badSrc %u, badDst %u -> %s (mode %d)\n",
+		err, badSrc, badDst, gSysCcsOk ? "PASS" : "FAILED (disabled)", gSysFlatCcs);
+}
+
 // Integrated GPUs (LNL, !hasVram): initialize the migrate VM (no VRAM identity map) and BCS0 copy queue for Tile4
 // surfvram copies and (M4) system-memory flat-CCS clears, without touching gClearOk or gHiOn.
 static void migQueueInit() {
-	if (gMigQ) return;
-	if (migrateInit()) return;
-	if (queueCreate(gMigVm, DRM_XE_ENGINE_CLASS_COPY, 0, &gMigQ)) {
-		gMigQ = nullptr;
-		say("migrate copy queue (integrated): FAILED to create BCS0 queue\n");
-		return;
+	if (!gMigQ) {
+		if (migrateInit()) return;
+		if (queueCreate(gMigVm, DRM_XE_ENGINE_CLASS_COPY, 0, &gMigQ)) {
+			gMigQ = nullptr;
+			say("migrate copy queue (integrated): FAILED to create BCS0 queue\n");
+			return;
+		}
+		say("migrate copy queue (integrated): BCS0 queue ready\n");
 	}
-	say("migrate copy queue (integrated): BCS0 queue ready\n");
+	if (xePlatformSysFlatCcs(gXePlat) && gHasFlatCcs && gSysFlatCcs) sysCcsClearInit();
 }
 
 // ─── BO moves (xe_bo_migrate / ttm_bo_validate + xe_migrate_copy, TTM eviction): BOs the CPU never maps live outside
@@ -5786,16 +6019,6 @@ static int boMakeVisible(XeClientState *c, XeBo *bo) {
 // client's EXEC/VM_BIND held (c->migrating), bindings remapped, the old blocks freed after the invalidation.
 static constexpr uint64_t kMoveVa = 3ull << 40;   // 3 TB: the migrate VM's window onto a BO's new system pages
 
-// A copy in a migrate-VM window (kMoveVa, kSurfVa) whose job did not complete in time may still run, until the kernel
-// job watchdog resets the GT. Linux never frees memory a migrate job may still touch (the job's fence sits in the BOs'
-// dma-resv); here the memory it reads and writes is kept (leaked: the BO and the pages), its window stays mapped, and
-// the next copy through a window first waits for that job (EBUSY if it still runs).
-static XeFence gMigLate = {0, ~0u, 0, 0};
-static bool migLateDone() {
-	return fenceSignaled(gMigLate) ||
-		!waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitMigrate, [] { return fenceSignaled(gMigLate); });
-}
-
 // *keep (rb8e): the copy may still run or the window's invalidation did not complete: the caller must not unmap or free
 // sys (it is the BO's backing on success anyway)
 static int vramCopyToSys(XeBo *bo, IOBufferMemoryDescriptor *sys, const DmaMap &dma, bool *keep) {
@@ -5810,7 +6033,9 @@ static int vramCopyToSys(XeBo *bo, IOBufferMemoryDescriptor *sys, const DmaMap &
 	tmp.size = bo->size;
 	tmp.sys = sys;
 	tmp.dma = dma;   // borrowed: the caller keeps the mapping
+	IOLockLock(gMigPtLock);
 	int err = vmMap(gMigVm, &tmp, 0, bo->size, kMoveVa, 2, 0, &ctx, true);   // PAT 2: WB, coherent (XE_CACHE_WB)
+	IOLockUnlock(gMigPtLock);
 	asm volatile("sfence" : : : "memory");
 	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));   // the next migrate job invalidates its TLB
 	static constexpr uint32_t kMax = 1500, kChunk = 8u << 20;
@@ -5857,7 +6082,9 @@ static int vramCopyToSys(XeBo *bo, IOBufferMemoryDescriptor *sys, const DmaMap &
 		IOLockUnlock(gMoveLock);
 		return ETIME;    // kMoveVa stays mapped to the kept pages
 	}
+	IOLockLock(gMigPtLock);
 	vmUnmap(gMigVm, kMoveVa, bo->size, &ctx);
+	IOLockUnlock(gMigPtLock);
 	// rb8e: sealed with the migrate queue's jobs too (as pmCopyAll), and awaited before a failed move lets the pages go
 	if (!migWindowAwait(migWindowSeal(&ctx, gMigVm), kMigWinMove)) *keep = true;
 	IOLockUnlock(gMoveLock);
@@ -7629,7 +7856,10 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 				bo = pre ? pre : static_cast<XeBo *>(c->bos.get(op.obj));
 				// xe_vm_bind_ioctl_validate_bo, in its overflow-safe form (WAS obj_offset + range > size, which wraps)
 				if (!bo || op.range > bo->size || op.obj_offset > bo->size - op.range) return EINVAL;
-				if (bo->noComp && comp) return EINVAL;   // xe_vm_bind_ioctl_validate_bo
+				if (!xeVmBindCompCheck(xePlatformHasVram(gXePlat), bo->vram, bo->noComp, bo->ccsCleared, comp)) {
+					if (!bo->noComp && comp && !bo->vram && !xePlatformHasVram(gXePlat)) gSysCcsSt.compRefused++;
+					return EINVAL;   // xe_vm_bind_ioctl_validate_bo (+ LNL flat-CCS guard)
+				}
 				// xe_vm_bind_ioctl_validate_bo: a BO the CPU caches (WB) needs a coherent PAT index (XE_COH_NONE refused)
 				if (bo->caching == DRM_XE_GEM_CPU_CACHING_WB && !((kPatCoherent >> op.pat_index) & 1)) return EINVAL;
 				// rb7r: xe_vma_create: a new mapping (WILLNEED) of a DONTNEED BO EBUSY, of a purged one EINVAL
@@ -7638,7 +7868,10 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 					else gPurgeSt.bindPurged++;
 					return bo->purgeState == kMadvDontneed ? EBUSY : EINVAL;
 				}
-				if (comp && bo->vram) bo->compBound = true;
+				if (comp && (bo->vram || bo->ccsCleared)) {
+					bo->compBound = true;
+					if (!bo->vram) gSysCcsSt.compBinds++;
+				}
 				if (bo->scanout && comp && !bo->compWarned) {
 					// legal (xe's display decompresses CCS modifiers), but a plane that reads the surface linear shows the
 					// compressed bytes: say so once per BO
@@ -9688,10 +9921,18 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	if (!err && len) {
 		sys.size = len;
 		if (!sys.dma.map(md)) err = ENOMEM;
-		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: WB, coherent
+		else {
+			IOLockLock(gMigPtLock);
+			err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true);   // PAT 2: WB, coherent
+			IOLockUnlock(gMigPtLock);
+			if (!err) mapped = true;
+		}
 	}
 	if (!err && len && tiled) {   // the backing as one range (it may be in runs): PAT 0 on VRAM, PAT 2 (WB coherent) on sysmem
-		if ((err = vmMap(gMigVm, bo, 0, bo->size, kSurfTiledVa, bo->vram ? 0 : 2, 0, &ctx, true)) == 0) tmapped = true;
+		IOLockLock(gMigPtLock);
+		err = vmMap(gMigVm, bo, 0, bo->size, kSurfTiledVa, bo->vram ? 0 : 2, 0, &ctx, true);
+		IOLockUnlock(gMigPtLock);
+		if (!err) tmapped = true;
 	}
 	if (!err && len) {
 		asm volatile("sfence" : : : "memory");
@@ -9751,8 +9992,12 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 			g2hLog("surfvram copy of %llu KB did not complete within 2 s: its memory is kept\n", len >> 10);
 		}
 	}
-	if (tmapped && !late) vmUnmap(gMigVm, kSurfTiledVa, bo->size, &ctx);   // a late copy keeps it, as the pages
-	if (mapped && !late) vmUnmap(gMigVm, kSurfVa, len, &ctx);
+	if ((tmapped || mapped) && !late) {
+		IOLockLock(gMigPtLock);
+		if (tmapped) vmUnmap(gMigVm, kSurfTiledVa, bo->size, &ctx);   // a late copy keeps it, as the pages
+		if (mapped) vmUnmap(gMigVm, kSurfVa, len, &ctx);
+		IOLockUnlock(gMigPtLock);
+	}
 	// rb8e: one seal for both windows (the tables wait for the migrate queue's jobs too, as pmCopyAll's), and the pages
 	// and the backing's VRAM are let go only once its invalidation has completed (migWindowAwait). WAS sealed without
 	// waiting and the DMA unmapped at once, the caller then free to release the pages (NMXAccel's page-offs and page-ons)
@@ -9861,7 +10106,12 @@ int xeVramRead(uint64_t dpa, uint64_t len, void *dst) {
 	if (!err) {
 		sys.size = len;
 		if (!sys.dma.map(md)) err = ENOMEM;
-		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: WB, coherent
+		else {
+			IOLockLock(gMigPtLock);
+			err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true);   // PAT 2: WB, coherent
+			IOLockUnlock(gMigPtLock);
+			if (!err) mapped = true;
+		}
 	}
 	if (!err) {
 		asm volatile("sfence" : : : "memory");
@@ -9902,7 +10152,9 @@ int xeVramRead(uint64_t dpa, uint64_t len, void *dst) {
 	}
 	// rb8e: the pages (freed below) only once the window's invalidation has completed, as svCopyBo
 	if (mapped && !late) {
+		IOLockLock(gMigPtLock);
 		vmUnmap(gMigVm, kSurfVa, len, &ctx);
+		IOLockUnlock(gMigPtLock);
 		if (!migWindowAwait(migWindowSeal(&ctx, gMigVm), kMigWinRead)) {
 			late = true;
 			md->retain();   // never released, with its IOVA mapping (the copy itself completed: the data is good)
@@ -10909,15 +11161,15 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			bo->gemFlags = g->flags;
 			bo->placement = g->placement;
 			bo->vmPrivate = g->vm_id != 0;   // rb7t: xe's bo->vm (never PRIME-exported)
+			const bool scanout = (g->flags & DRM_XE_GEM_CREATE_FLAG_SCANOUT) != 0;
+			bo->scanout = scanout;
+			bo->noComp = (g->flags & DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION) != 0;
 			clientMapsPrune(c);
 			if (xeMemUserRegion(gXePlat, g->placement) == XE_MEM_VRAM0) {   // VRAM instance 1 (xe_memregion.h)
 				const bool visible = g->flags & DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM;
 				// Scan-out: one physical run (above the window unless the CPU needs it), so NMXAccel's pin can hand the
 				// display a single DPA range. Linux needs no physical run (the display pins the BO and writes one GGTT
 				// PTE per page); here the pin interface takes one range.
-				const bool scanout = g->flags & DRM_XE_GEM_CREATE_FLAG_SCANOUT;
-				bo->scanout = scanout;
-				bo->noComp = g->flags & DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION;
 				if (!vramAllocBo(bo, g->size, visible, scanout) && gNDef) {   // VRAM unbinds still hold until their invalidation
 					tlbWait(c, gTlbSeq);
 					deferReap();
@@ -10957,6 +11209,13 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					return ENOMEM;
 				}
 				flushRange(bo->sys->getBytesNoCopy(), g->size);
+				if (xeSysBoNeedsCcsClear(xePlatformSysFlatCcs(gXePlat), gHasFlatCcs, gSysFlatCcs != 0 && gSysCcsOk, false,
+					bo->noComp, bo->caching)) {
+					if ((err = sysCcsClear(bo)) != 0) {
+						boPut(bo);
+						return err;
+					}
+				}
 				bo->sysRefs = (uint32_t)bo->sys->getRetainCount();   // rb7r: no CPU mapping yet (purgeBlocked)
 			} else if (!gClearOk || vramClear(bo)) {   // fresh VRAM reads as zeros, like a new TTM BO
 				if (!boVisible(bo)) {   // the CPU cannot reach it, and the copy engine failed

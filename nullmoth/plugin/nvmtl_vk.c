@@ -15,6 +15,9 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <math.h>
+#include <os/lock.h>
+#include <sys/sysctl.h>
+#include <time.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
@@ -178,9 +181,31 @@ static int g_integrated;   /* VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (M7: unifie
 int nvmtl_vk_is_integrated(void) { return g_integrated; }
 static int nvmtl_igpu_ccs_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IGPU_CCS"); on = e && e[0] == '1'; }
-    return on;
+    static int env = -2;
+    if (env == -2) {
+        const char *e = getenv("NVMTL_IGPU_CCS");
+        env = (e && e[0]) ? (e[0] == '1' ? 1 : 0) : -1;
+    }
+    if (env >= 0) return env;
+    /* No explicit env override: poll kernel debug.intelxe.sys_flat_ccs once per second (0 off, 1 kernel ready for
+       NVMTL_IGPU_CCS=1 opt-in tests, 2 live opt-in for WindowServer and apps). */
+    static uint64_t next;
+    static int cached, said = -1;
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&lk);
+    if (now >= next) {
+        next = now + 1000000000ull;
+        int v = 0; size_t sz = sizeof v;
+        cached = (sysctlbyname("debug.intelxe.sys_flat_ccs", &v, &sz, NULL, 0) == 0 && v >= 2);
+        if (cached != said) {
+            said = cached;
+            nvlog("vk: iGPU flat CCS (debug.intelxe.sys_flat_ccs=%d) -> %s", v, cached ? "ON" : "off");
+        }
+    }
+    const int r = cached;
+    os_unfair_lock_unlock(&lk);
+    return r;
 }
 static int g_budget_ext;
 static int g_rt;
