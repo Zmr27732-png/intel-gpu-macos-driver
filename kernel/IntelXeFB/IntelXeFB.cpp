@@ -1527,7 +1527,7 @@ public:
 		if (!value) return kIOReturnBadArgument;
 		switch (attr) {
 		case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-		case kConnectionFlags: *value = 0; return kIOReturnSuccess;   // an external monitor, not a built-in panel
+		case kConnectionFlags: *value = fIsLnl ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   // LNL eDP is a built-in panel
 		case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
 		case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
 			*value = 0x00000002; return kIOReturnSuccess;
@@ -2828,7 +2828,8 @@ const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t
 		const uint32_t sw = t.horizontalScaled, sh = t.verticalScaled;
 		if (sw != t.horizontalActive || sh != t.verticalActive) {
 			if (!fScalerPublished || fHomeOwned < 0) return "no HiDPI home surface";
-			if (!sw || !sh || sw < t.horizontalActive || sh < t.verticalActive) return "upscaled timing";
+			if (!sw || !sh || (!fIsLnl && (sw < t.horizontalActive || sh < t.verticalActive)) ||
+			    (fIsLnl && (sw < t.horizontalActive / 2 || sh < t.verticalActive / 2))) return "upscaled timing";
 			if (t.horizontalScaledInset || t.verticalScaledInset || t.scalerFlags) return "scaler inset or flags";
 			if (sw > kScalerMaxW || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax) return "scaled size above the scaler's";
 			const uint32_t hs = (uint32_t)(((uint64_t)sw << 16) / t.horizontalActive), vs = (uint32_t)(((uint64_t)sh << 16) / t.verticalActive);
@@ -2861,12 +2862,12 @@ void IntelXeFramebuffer::publishScalerInfo()
 	if (!gHidpi) { removeProperty(kIOFBScalerInfoKey); return; }   // opt-in: intelxefb-hidpi=1
 	if (!fScaling || fHomeOwned < 0 || !fCdclkKhz) { removeProperty(kIOFBScalerInfoKey); FBLOG("scaler: no HiDPI modes (scaling %d, home %d, cdclk %u)", (int)fScaling, fHomeOwned, fCdclkKhz); return; }
 	IODisplayScalerInformation si; bzero(&si, sizeof si);
-	si.scalerFeatures = kIOScaleCanDownSamplePixels;
+	si.scalerFeatures = kIOScaleCanDownSamplePixels | (fIsLnl ? kIOScaleCanUpSamplePixels : 0);
 	// 16:10 panels (2880x1800) need 2400 vertical for 1920x1200@2x (3840x2400 = 36.86 MB <= kHomeMax 37.75 MB)
 	const uint32_t maxH = fIsLnl ? 2400u : kScalerMaxH;
 	si.maxHorizontalPixels = kScalerMaxW; si.maxVerticalPixels = maxH;
 	if (OSData *d = OSData::withBytes(&si, sizeof si)) { setProperty(kIOFBScalerInfoKey, d); d->release(); fScalerPublished = true; }
-	FBLOG("scaler: IOFBScalerInfo published (downscale, up to %ux%u)", kScalerMaxW, maxH);
+	FBLOG("scaler: IOFBScalerInfo published (%s, up to %ux%u)", fIsLnl ? "up+downscale" : "downscale", kScalerMaxW, maxH);
 }
 
 // The HiDPI home surface: a zeroed display buffer from IntelXe.kext inside the BAR2 window, mapped write-combined and at
@@ -3079,14 +3080,18 @@ void IntelXeFramebuffer::vrrModesInit()
 		bcopy(fEdid, fEdidOut, fEdidLen);
 		fEdidOutLen = fEdidLen;
 		bool changed = false;
-		// v10m: the firmware's timing among the EDID's own (the G5 lists it in its DisplayID block, which v10l never read)
+		// v10m: the firmware's timing among the EDID's own (the G5 lists it in its DisplayID block, which v10l never read).
+		// Note: macOS CoreDisplay ignores DisplayID 2.0 Type VII blocks (tag 0x22), so if the base block has no DTD #1
+		// and the only extension is DisplayID 2.0, we must still append a DisplayID 1.3 Type I block for CoreDisplay.
+		const bool did2Only = !same && fEdidLen >= 256 && fEdid[128] == 0x70 && fEdid[129] >= 0x20;
 		bool listed = false;
-		for (int i = 0; fEdidParse && i < fEdidParse->count; i++) {
+		for (int i = 0; !did2Only && fEdidParse && i < fEdidParse->count; i++) {
 			const intelxeedid::Mode &m = fEdidParse->modes[i];
 			if ((uint32_t)m.hdisplay == fWidth && (uint32_t)m.vdisplay == fHeight && (uint32_t)m.htotal == fHT &&
 			    (uint32_t)m.vtotal == fVT && (uint32_t)(m.hsync_start - m.hdisplay) == fHSS - fWidth && m.clock / 10 == (int)want)
 				listed = true;
 		}
+		uint32_t lowestHz = 0;
 		if (pc == want && same) {
 			// the preferred timing already is the firmware's
 		} else if (listed) {
@@ -3110,39 +3115,61 @@ void IntelXeFramebuffer::vrrModesInit()
 				changed = true;
 				FBLOG("edid: firmware timing %ux%u at %u0 kHz in the CTA block (slot %u) for CoreDisplay", fWidth, fHeight, want, last - 128);
 			}
-		} else if (want > 0xFFFF && want <= 0x1000000) {
-			// DisplayID 1.3 extension: section header (version, length, product type, extension count), a Type I
-			// detailed timing block (tag 0x03, 20-byte descriptor, every field stored minus 1), section checksum
+		} else if (want <= 0x1000000 && (want > 0xFFFF || did2Only)) {
+			// DisplayID 1.3 extension: section header (version, length, product type, extension count), Type I
+			// detailed timing block (tag 0x03, 20-byte descriptors, every field stored minus 1), section checksum.
+			// On DisplayID 2.0 panels (e.g. LNL eDP), mirror both the preferred firmware timing and any LRR/lower-rate
+			// native-size timing from DisplayID 2.0 so CoreDisplay sees full 120/60 Hz with physical dimensions.
 			const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(fPipe));
+			const uint8_t ar = (fWidth * 10 == fHeight * 16) ? 0x03 : 0x04;
 			uint8_t *x = fEdidOut + fEdidLen;
 			bzero(x, 128);
-			x[0] = 0x70; x[1] = 0x13; x[2] = 23; x[3] = 0x00; x[4] = 0;
-			uint8_t *t = x + 5;
-			t[0] = 0x03; t[1] = 0x00; t[2] = 20;
-			uint8_t *dsc = t + 3;
 			auto w16 = [](uint8_t *q, uint32_t v) { q[0] = (uint8_t)v; q[1] = (uint8_t)(v >> 8); };
-			const uint32_t c = want - 1;
-			dsc[0] = (uint8_t)c; dsc[1] = (uint8_t)(c >> 8); dsc[2] = (uint8_t)(c >> 16);
-			dsc[3] = 0x80 | 0x04;   // preferred, 16:9
-			w16(dsc + 4, fWidth - 1); w16(dsc + 6, fHT - fWidth - 1);
-			w16(dsc + 8, (fHSS - fWidth - 1) | (((ddi >> 16) & 1) << 15)); w16(dsc + 10, fHSE - fHSS - 1);
-			w16(dsc + 12, fHeight - 1); w16(dsc + 14, fVT - fHeight - 1);
-			w16(dsc + 16, (fVSS - fHeight - 1) | (((ddi >> 17) & 1) << 15)); w16(dsc + 18, fVSE - fVSS - 1);
+			uint32_t nd = 0;
+			auto emitType1 = [&](uint32_t clk10k, uint32_t vt, bool pref) {
+				if (nd >= 5 || clk10k == 0 || clk10k > 0x1000000 || vt <= fHeight) return;
+				uint8_t *dsc = x + 8 + nd * 20;
+				const uint32_t c = clk10k - 1;
+				dsc[0] = (uint8_t)c; dsc[1] = (uint8_t)(c >> 8); dsc[2] = (uint8_t)(c >> 16);
+				dsc[3] = (pref ? 0x80u : 0u) | ar;
+				w16(dsc + 4, fWidth - 1); w16(dsc + 6, fHT - fWidth - 1);
+				w16(dsc + 8, (fHSS - fWidth - 1) | (((ddi >> 16) & 1) << 15)); w16(dsc + 10, fHSE - fHSS - 1);
+				w16(dsc + 12, fHeight - 1); w16(dsc + 14, vt - fHeight - 1);
+				w16(dsc + 16, (fVSS - fHeight - 1) | (((ddi >> 17) & 1) << 15)); w16(dsc + 18, fVSE - fVSS - 1);
+				nd++;
+			};
+			emitType1(want, fVT, true);
+			if (did2Only && fEdidParse) {
+				for (int i = 0; i < fEdidParse->count; i++) {
+					const intelxeedid::Mode &m = fEdidParse->modes[i];
+					if ((uint32_t)m.hdisplay == fWidth && (uint32_t)m.vdisplay == fHeight &&
+					    (uint32_t)m.htotal == fHT && (uint32_t)m.vtotal > fVT && (uint32_t)m.vtotal <= 8192) {
+						const uint32_t c10 = (uint32_t)((m.clock + 5) / 10);
+						emitType1(c10, (uint32_t)m.vtotal, false);
+						const uint32_t hz = (uint32_t)((uint64_t)c10 * 10000 / ((uint64_t)fHT * (uint32_t)m.vtotal));
+						if (hz && (!lowestHz || hz < lowestHz)) lowestHz = hz;
+					}
+				}
+			}
+			const uint32_t payload = 3 + 20 * nd;
+			x[0] = 0x70; x[1] = 0x13; x[2] = (uint8_t)payload; x[3] = 0x00; x[4] = 0;
+			x[5] = 0x03; x[6] = 0x00; x[7] = (uint8_t)(20 * nd);
 			uint8_t sum = 0;
-			for (int i = 1; i < 5 + 23; i++) sum = (uint8_t)(sum + x[i]);
-			x[5 + 23] = (uint8_t)(0x100 - sum);
+			for (uint32_t i = 1; i < 5 + payload; i++) sum = (uint8_t)(sum + x[i]);
+			x[5 + payload] = (uint8_t)(0x100 - sum);
 			edidSum(x);
 			fEdidOutLen = fEdidLen + 128;
 			fEdidOut[126] = (uint8_t)(fEdidOutLen / 128 - 1);
 			changed = true;
-			FBLOG("edid: firmware timing %ux%u at %u0 kHz as a DisplayID extension (block %u) for CoreDisplay", fWidth, fHeight, want, fEdidLen / 128);
+			FBLOG("edid: %u timing(s) (%ux%u at %u0 kHz%s) as a DisplayID 1.3 extension (block %u) for CoreDisplay",
+			      nd, fWidth, fHeight, want, lowestHz ? " + LRR lower rate" : "", fEdidLen / 128);
 		}
 		// HiDPI (opt-in): the downscale multiplies the pipe's pixel rate, and the display clock caps it (progCheck), so the
 		// firmware's 165/180 Hz timings take no HiDPI mode. CoreDisplay derives scaled timings only from the EDID's, so
 		// the firmware's raster at lower pixel clocks (100, 75, 60 Hz: the same totals, M/N only) goes in as one more
 		// DisplayID extension of Type I timings. Without intelxefb-hidpi nothing here changes.
-		uint32_t lowestHz = 0;
-		if (gHidpi && fEdidOutLen + 128 <= kEdidMax && fEdidOutLen >= 128) {
+		// On DisplayID 2.0 panels where we already mirrored the panel's true 120 Hz + LRR 60 Hz above, skip fake M/N rates.
+		if (gHidpi && !did2Only && fEdidOutLen + 128 <= kEdidMax && fEdidOutLen >= 128) {
 			static const uint32_t kLowHz[] = { 100, 75, 60 };
 			const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(fPipe));
 			uint8_t *x = fEdidOut + fEdidOutLen;
@@ -3184,15 +3211,18 @@ void IntelXeFramebuffer::vrrModesInit()
 			uint32_t minH = d[7] + ((d[4] & 0x04) ? 255 : 0), maxH = d[8] + ((d[4] & 0x08) ? 255 : 0);
 			const uint32_t lineLowK = lowestHz ? fVT * lowestHz / 1000 : lineK;   // the HiDPI timings' lowest line rate
 			const uint32_t want0 = lineLowK > 1 ? lineLowK - 1 : lineLowK, want1 = lineTopK + 2;
-			if (minH > want0 || maxH < want1) {
+			const uint32_t minV = d[5] + ((d[4] & 0x01) ? 255 : 0);
+			const uint32_t wantMinV = (lowestHz && lowestHz < minV) ? lowestHz : minV;
+			if (minH > want0 || maxH < want1 || wantMinV < minV) {
 				if (minH > want0) minH = want0;
 				if (maxH < want1) maxH = want1;
+				if (wantMinV < minV) { d[4] &= (uint8_t)~0x01; d[5] = (uint8_t)wantMinV; }
 				d[4] &= (uint8_t)~0x0C;
 				if (minH > 255) { d[4] |= 0x04; d[7] = (uint8_t)(minH - 255); } else d[7] = (uint8_t)minH;
 				if (maxH > 255) { d[4] |= 0x08; d[8] = (uint8_t)(maxH - 255); } else d[8] = (uint8_t)maxH;
 				if (d[9] * 10u < (uint32_t)(fPclkMax / 1000000) + 1) d[9] = (uint8_t)((fPclkMax / 1000000 + 10) / 10);
 				changed = true;
-				FBLOG("edid: range limits widened to %u-%u kHz for the firmware's %u kHz line rate", minH, maxH, lineK);
+				FBLOG("edid: range limits widened to %u-%u kHz, minV %u Hz for the firmware's %u kHz line rate", minH, maxH, wantMinV, lineK);
 			}
 			break;
 		}
@@ -3664,6 +3694,19 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fRegs = (volatile uint8_t *)fMMIO->getVirtualAddress();
 	if (!adoptFirmwareMode(ap->getPhysicalAddress(), ap->getLength())) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
 	guardBegin();   // before anything that could take the machine down; published before the framebuffer is
+	{
+		int v = 0;
+		if (intelxeBootArg("IntelXeFB", "intelxefb_hidpi", &v, sizeof v)) gHidpi = v;
+		if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+			if (OSObject *o = opt->copyProperty("intelxefb-hidpi")) {
+				OSData *d = OSDynamicCast(OSData, o); OSString *str = OSDynamicCast(OSString, o);
+				const char c = d && d->getLength() ? *(const char *)d->getBytesNoCopy() : str && str->getLength() ? str->getCStringNoCopy()[0] : '0';
+				gHidpi = c == '1';
+				o->release();
+			}
+			opt->release();
+		}
+	}
 	probeEdid();
 	parseEdid();
 	vrrProbeCaps();
@@ -3682,19 +3725,6 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		const uint32_t cd = cdRaw & 0x7FF;
 		fCdclkKhz = cd ? (cd + 2) * 500 : (fIsLnl ? 652800u : 0u);
 		FBLOG("cdclk: %u kHz (CDCLK_CTL 0x%x%s)", fCdclkKhz, cdRaw, (!cd && fIsLnl) ? ", LNL fallback" : "");
-	}
-	{
-		int v = 0;
-		if (intelxeBootArg("IntelXeFB", "intelxefb_hidpi", &v, sizeof v)) gHidpi = v;
-		if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
-			if (OSObject *o = opt->copyProperty("intelxefb-hidpi")) {
-				OSData *d = OSDynamicCast(OSData, o); OSString *str = OSDynamicCast(OSString, o);
-				const char c = d && d->getLength() ? *(const char *)d->getBytesNoCopy() : str && str->getLength() ? str->getCStringNoCopy()[0] : '0';
-				gHidpi = c == '1';
-				o->release();
-			}
-			opt->release();
-		}
 	}
 	publishScalerInfo();
 	{
@@ -4126,7 +4156,9 @@ void IntelXeFramebuffer::buildModes()
 	pn.width = fWidth; pn.height = fHeight; pn.htotal = fHT; pn.vtotal = fVT; pn.pclkHz = fPclk;
 	pn.hsyncStart = fHSS; pn.hsyncEnd = fHSE; pn.vsyncStart = fVSS; pn.vsyncEnd = fVSE;
 	pn.vrr = fVrrCapable && fVrrAllowed; pn.vrrMin = (int)fVrrMinHz; pn.vrrMax = (int)fVrrMaxHz;
-	pn.scaling = fScaling; pn.rates = fRates; pn.commonRates = fCommonRates; pn.maxVtotal = 8192;
+	// On LNL with HiDPI on, let GPU-scaled Retina HiDPI modes own scaled sizes (avoiding hardware PS_CTRL scaler throttling).
+	pn.scaling = (fIsLnl && gHidpi) ? false : fScaling;
+	pn.rates = fRates; pn.commonRates = fCommonRates; pn.maxVtotal = 8192;
 	pn.edid = fEdidParse;
 	if (fEdidParse && fEdidParse->count) {
 		const uint32_t ddi = fPipe >= 0 ? rd(TRANS_DDI_FUNC_CTL(fPipe)) : 0, sel = (ddi >> 27) & 0xF, w = (ddi >> 1) & 7;
@@ -4137,6 +4169,14 @@ void IntelXeFramebuffer::buildModes()
 		if (sk.linkRate < 162000 || sk.linkRate > 810000) {   // no clock readback: the sink's LINK_BW_SET (x 27 MHz)
 			uint8_t bw = 0;
 			sk.linkRate = dpcd(0x100, &bw, 1, false) == 0 && bw ? bw * 27000 : 810000;
+		}
+		// eDP DSC (e.g. 2880x1800@120 Hz at 749.7 MHz over HBR2 x4 = 720 MHz uncompressed): the GOP is already
+		// running fPclk on this trained link, so widen the link budget so matching EDID modes (120/60 Hz LRR) pass.
+		const uint64_t uncompMaxKhz = (uint64_t)sk.linkRate * (uint64_t)sk.lanes * 8 / (10 * 3);   // 24 bpp, 8b/10b
+		if (fPclk / 1000 > uncompMaxKhz && sk.linkRate < 810000) {
+			FBLOG("modes: adopted pclk %llu kHz > uncompressed %d kHz x%d (%llu kHz): DSC active, widening link check",
+			      fPclk / 1000, sk.linkRate, sk.lanes, uncompMaxKhz);
+			sk.linkRate = 810000;
 		}
 		sk.bpp = 24; sk.interlace = false; sk.ycbcr420 = false; sk.displayVer = 14;
 		intelxeedid::Mode *valid = (intelxeedid::Mode *)IOMallocZero(sizeof(intelxeedid::Mode) * intelxeedid::kMaxModes);
