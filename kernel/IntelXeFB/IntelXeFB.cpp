@@ -256,12 +256,18 @@ struct NMXPipeGamma {
 	unsigned int count;     // kGammaSize or 0
 	unsigned int lut[1024];
 };
-// DP AUX (Linux intel_dp_aux_regs.h, display 14 = no xe2lpd remap): A 0x64010, B 0x64110, USBC1-4 0x16f210 + n*0x200;
+// DP AUX (Linux intel_dp_aux_regs.h):
+//   display 14 (BMG/MTL): A 0x64010, B 0x64110, USBC1-4 0x16f210 + n*0x200
+//   display 20+ (LNL/Xe2_LPD, __xe2lpd_aux_ch_idx): A 0x16fa10, B 0x16fc10, USBC1-4 0x16f210 + n*0x200
 // five data registers follow each control register
 constexpr uint32_t kAuxCtl[6] = { 0x64010, 0x64110, 0x16f210, 0x16f410, 0x16f610, 0x16f810 };
+constexpr uint32_t kAuxCtlLnl[6] = { 0x16fa10, 0x16fc10, 0x16f210, 0x16f410, 0x16f610, 0x16f810 };
 constexpr const char *kAuxName[6] = { "A", "B", "USBC1", "USBC2", "USBC3", "USBC4" };
 constexpr uint32_t AUX_SEND_BUSY = 1u << 31, AUX_DONE = 1u << 30, AUX_TIME_OUT_ERROR = 1u << 28, AUX_TIME_OUT_MAX = 3u << 26;
 constexpr uint32_t AUX_RECEIVE_ERROR = 1u << 25, AUX_POWER_REQUEST = 1u << 19;
+// Xe2_LPD (display 20+) PICA power well controlling the 0x16f... AUX registers (intel_dp_aux_regs.h)
+constexpr uint32_t XE2LPD_PICA_PW_CTL = 0x16fe04;
+constexpr uint32_t XE2LPD_PICA_CTL_POWER_REQUEST = 1u << 31, XE2LPD_PICA_CTL_POWER_STATUS = 1u << 30;
 // SKL+ sync pulses as intel_dp_aux: fast-wake 18 (10 precharge + 8 preamble), normal 32 (16 + 16), each field = count - 1
 constexpr uint32_t AUX_SYNC = (17u << 5) | 31u;
 constexpr uint8_t DP_AUX_I2C_WRITE = 0x0, DP_AUX_I2C_READ = 0x1, DP_AUX_I2C_MOT = 0x4;
@@ -2856,9 +2862,11 @@ void IntelXeFramebuffer::publishScalerInfo()
 	if (!fScaling || fHomeOwned < 0 || !fCdclkKhz) { removeProperty(kIOFBScalerInfoKey); FBLOG("scaler: no HiDPI modes (scaling %d, home %d, cdclk %u)", (int)fScaling, fHomeOwned, fCdclkKhz); return; }
 	IODisplayScalerInformation si; bzero(&si, sizeof si);
 	si.scalerFeatures = kIOScaleCanDownSamplePixels;
-	si.maxHorizontalPixels = kScalerMaxW; si.maxVerticalPixels = kScalerMaxH;
+	// 16:10 panels (2880x1800) need 2400 vertical for 1920x1200@2x (3840x2400 = 36.86 MB <= kHomeMax 37.75 MB)
+	const uint32_t maxH = fIsLnl ? 2400u : kScalerMaxH;
+	si.maxHorizontalPixels = kScalerMaxW; si.maxVerticalPixels = maxH;
 	if (OSData *d = OSData::withBytes(&si, sizeof si)) { setProperty(kIOFBScalerInfoKey, d); d->release(); fScalerPublished = true; }
-	FBLOG("scaler: IOFBScalerInfo published (downscale, up to %ux%u)", kScalerMaxW, kScalerMaxH);
+	FBLOG("scaler: IOFBScalerInfo published (downscale, up to %ux%u)", kScalerMaxW, maxH);
 }
 
 // The HiDPI home surface: a zeroed display buffer from IntelXe.kext inside the BAR2 window, mapped write-combined and at
@@ -3059,7 +3067,7 @@ void IntelXeFramebuffer::vrrModesInit()
 {
 	if (!gVrrModes) return;
 	char dummy[8];
-	if (fEdidLen >= 256 && fEdidLen + 128 <= kEdidMax && !intelxeBootArg("IntelXeFB", "-intelxefb_noedidfix", dummy, sizeof dummy)) {
+	if (fEdidLen >= 128 && fEdidLen + 128 <= kEdidMax && !intelxeBootArg("IntelXeFB", "-intelxefb_noedidfix", dummy, sizeof dummy)) {
 		const uint8_t *b = fEdid + 54;
 		auto B = [b](int k) -> uint32_t { return b[k]; };
 		const uint32_t ha = B(2) | (B(4) >> 4) << 8, hb = B(3) | (B(4) & 15) << 8, va = B(5) | (B(7) >> 4) << 8, vb = B(6) | (B(7) & 15) << 8;
@@ -3084,7 +3092,7 @@ void IntelXeFramebuffer::vrrModesInit()
 		} else if (listed) {
 			FBLOG("edid: the firmware's timing %ux%u at %u0 kHz is in the EDID already (%s): nothing added", fWidth, fHeight, want,
 			      fEdidParse->hasDisplayId ? "DisplayID" : "a detailed timing");
-		} else if (want <= 0xFFFF && fEdid[128] == 0x02 && fEdid[130] >= 4) {
+		} else if (fEdidLen >= 256 && want <= 0xFFFF && fEdid[128] == 0x02 && fEdid[130] >= 4) {
 			uint32_t last = 0;
 			for (uint32_t o = 128u + fEdid[130]; o + 18 <= 255 && (fEdid[o] | fEdid[o + 1]); o += 18) last = o;
 			if (last) {
@@ -3147,7 +3155,7 @@ void IntelXeFramebuffer::vrrModesInit()
 				const uint32_t c = (uint32_t)((lowPc + 5000) / 10000) - 1;
 				uint8_t *dsc = x + 8 + nd * 20;
 				dsc[0] = (uint8_t)c; dsc[1] = (uint8_t)(c >> 8); dsc[2] = (uint8_t)(c >> 16);
-				dsc[3] = 0x04;   // 16:9, not preferred
+				dsc[3] = (fWidth * 10 == fHeight * 16) ? 0x03 : 0x04;   // 16:10 or 16:9, not preferred
 				w16(dsc + 4, fWidth - 1); w16(dsc + 6, fHT - fWidth - 1);
 				w16(dsc + 8, (fHSS - fWidth - 1) | (((ddi >> 16) & 1) << 15)); w16(dsc + 10, fHSE - fHSS - 1);
 				w16(dsc + 12, fHeight - 1); w16(dsc + 14, fVT - fHeight - 1);
@@ -3631,9 +3639,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fIsLnl = (devId == 0x6420 || devId == 0x64a0 || devId == 0x64b0);
 	char dummy[8];
 	if (fIsLnl) {
-		fScaling = false; fRates = false; fCommonRates = false;
 		fVrrAllowed = false; fCurAllowed = false; fPipeBAllowed = false;
-		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (pipe gamma + sysmem flips, software cursor, no C20 modeset)", devId);
+		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (Xe2_LPD AUX EDID + scaling + LRR + HiDPI + pipe gamma + sysmem flips, no C20 modeset)", devId);
 	}
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_noscale", dummy, sizeof(dummy))) { fScaling = false; FBLOG("scaled modes off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_norates", dummy, sizeof(dummy))) { fRates = false; FBLOG("other refresh rates off by boot-arg"); }
@@ -3667,13 +3674,14 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (!fIsLnl) {
 		fCurOwned = ggttReserve(kCurGgtt, kCurBytes, "the cursor");
 		if (fCurOwned < 0) fCurAllowed = false;
-		fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
 	}
+	fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
 	{
 		// CDCLK_CTL bits 10:0, the CD frequency decimal: (MHz - 1) x 2 in u10.1 (intel_cdclk.c bxt_set_cdclk)
-		const uint32_t cd = rd(0x46000) & 0x7FF;
-		fCdclkKhz = cd ? (cd + 2) * 500 : 0;
-		FBLOG("cdclk: %u kHz (CDCLK_CTL 0x%x)", fCdclkKhz, cd);
+		const uint32_t cdRaw = rd(0x46000);
+		const uint32_t cd = cdRaw & 0x7FF;
+		fCdclkKhz = cd ? (cd + 2) * 500 : (fIsLnl ? 652800u : 0u);
+		FBLOG("cdclk: %u kHz (CDCLK_CTL 0x%x%s)", fCdclkKhz, cdRaw, (!cd && fIsLnl) ? ", LNL fallback" : "");
 	}
 	{
 		int v = 0;
@@ -3920,6 +3928,14 @@ void IntelXeFramebuffer::stop(IOService *provider)
 int IntelXeFramebuffer::auxXfer(uint32_t ctl, const uint8_t *tx, uint32_t txn, uint8_t *rx, uint32_t rxmax)
 {
 	if (txn > 20 || rxmax > 20) return -1;
+	if (fIsLnl && !(rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS)) {
+		wr(XE2LPD_PICA_PW_CTL, XE2LPD_PICA_CTL_POWER_REQUEST);
+		for (int w = 0; w < 200 && !(rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS); w++) IODelay(10);
+	}
+	if (!(rd(ctl) & AUX_POWER_REQUEST)) {
+		wr(ctl, rd(ctl) | AUX_POWER_REQUEST);
+		IODelay(1200);   // 600 us + margin (xelpdp_aux_power_well_enable)
+	}
 	uint32_t send = AUX_SEND_BUSY | AUX_DONE | AUX_TIME_OUT_ERROR | AUX_TIME_OUT_MAX | AUX_RECEIVE_ERROR |
 	                (txn << 20) | AUX_SYNC | AUX_POWER_REQUEST;
 	uint32_t status = 0;
@@ -4046,15 +4062,23 @@ void IntelXeFramebuffer::probeEdid()
 	int first = port == 1 ? 0 : port == 2 ? 1 : (port >= 4 && port <= 7) ? (int)port - 2 : -1;
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
 	fHpdPin = fIsLnl ? 0 : (port == 1 ? 1u << 16 : port == 2 ? 1u << 17 : (port >= 4 && port <= 7) ? 1u << (24 + port - 4) : 0);
-	const int maxScan = fIsLnl ? 0 : 6;   // LNL: only probe the adopted eDP DDI A/B AUX (never touch BMG TC AUX 0x16f210..)
+	const uint32_t *auxTbl = fIsLnl ? kAuxCtlLnl : kAuxCtl;
+	const uint32_t picaBefore = fIsLnl ? rd(XE2LPD_PICA_PW_CTL) : 0;
+	if (fIsLnl && !(picaBefore & XE2LPD_PICA_CTL_POWER_STATUS)) {
+		wr(XE2LPD_PICA_PW_CTL, XE2LPD_PICA_CTL_POWER_REQUEST);
+		for (int w = 0; w < 200 && !(rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS); w++) IODelay(10);
+		FBLOG("edid: LNL PICA PW 0x%08x -> 0x%08x", picaBefore, rd(XE2LPD_PICA_PW_CTL));
+	}
+	const int maxScan = fIsLnl ? 2 : 6;   // LNL: probe adopted eDP DDI A/B AUX (0x16fa10 / 0x16fc10)
 	for (int k = -1; k < maxScan; k++) {
 		int a = k < 0 ? first : k;
 		if (a < 0 || (k >= 0 && a == first)) continue;
 		if (fIsLnl && a >= 2) continue;
-		uint32_t ctl = kAuxCtl[a], before = rd(ctl);
-		if (!fIsLnl && !(before & AUX_POWER_REQUEST)) { wr(ctl, before | AUX_POWER_REQUEST); IODelay(1200); }   // 600 us + margin
+		uint32_t ctl = auxTbl[a], before = rd(ctl);
+		if (!(before & AUX_POWER_REQUEST)) { wr(ctl, before | AUX_POWER_REQUEST); IODelay(1200); }   // 600 us + margin
 		bool ok = readEdid(ctl);
-		if (!fIsLnl && !(before & AUX_POWER_REQUEST)) wr(ctl, rd(ctl) & ~AUX_POWER_REQUEST);
+		const uint32_t after = rd(ctl);
+		if (!(before & AUX_POWER_REQUEST)) wr(ctl, after & ~AUX_POWER_REQUEST);
 		if (ok) {
 			char name[14] = "";
 			for (int d = 54; d <= 108; d += 18)   // the monitor-name descriptor (tag 0xFC)
@@ -4062,11 +4086,12 @@ void IntelXeFramebuffer::probeEdid()
 					for (int i = 0; i < 13 && fEdid[d + 5 + i] != 0x0A; i++) name[i] = (char)fEdid[d + 5 + i];
 					break;
 				}
-			FBLOG("edid: %u bytes on AUX %s (DDI port select %u), monitor \"%s\"", fEdidLen, kAuxName[a], port, name);
+			FBLOG("edid: %u bytes on AUX %s (0x%x, DDI port select %u), monitor \"%s\"", fEdidLen, kAuxName[a], ctl, port, name);
 			setProperty("IntelXeFBEdidAux", kAuxName[a]);
 			fAux = ctl;
 			return;
 		}
+		if (fIsLnl) FBLOG("edid: AUX %s (0x%x) no reply (before 0x%08x after 0x%08x)", kAuxName[a], ctl, before, after);
 	}
 	FBLOG("edid: no reply on any AUX channel (DDI port select %u)", port);
 }
