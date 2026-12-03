@@ -725,6 +725,8 @@ static const uint8_t *xpGucByStem(const char *stem, uint32_t *size) {
 	return nullptr;
 }
 
+const uint8_t *xeProbeGucImage(const char *stem, uint32_t *size) { return xpGucByStem(stem, size); }
+
 const uint8_t *XeProbe::gucImage(uint32_t *size, const char **name) {
 	*name = fam ? fam->gucStem : "?";
 	return fam ? xpGucByStem(fam->gucStem, size) : nullptr;

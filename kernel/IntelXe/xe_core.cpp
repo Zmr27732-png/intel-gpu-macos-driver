@@ -1732,32 +1732,67 @@ void IntelXe::pcStart() {
 	wr(0xa210, 1u << 0);
 }
 
-// ─── bring-up: engine state, GuC with the copy class, CT, VRAM and the shared pages (gDevLock) ──────────────────
+static XeStolenMgr gStolen;
+
+// ─── bring-up: engine state, GuC with the copy class, CT, VRAM/stolen and the shared pages (gDevLock) ──────────
 int IntelXe::bringUp() {
 	if (up) return 0;
-	// lnl: everything below places objects in VRAM through BAR2 (BOs, page tables, LRCs, the UM queues, the display's
-	// buffers). BAR2 is VRAM only on a discrete part; on an integrated one from 12.70 it is the LMEMBAR (GSM, then the
-	// stolen DSM), and the integrated memory path does not exist yet (docs/design/DESIGN-lunar-lake.md). start refuses
-	// every integrated entry; this keeps anything that gets past start from treating stolen memory as VRAM.
-	if (!xePlatformBar2IsVram(gXePlat)) {
-		say("bring-up refused: %s has no VRAM and the integrated memory path is not implemented\n", gXePlat->name);
-		return ENODEV;
-	}
-	say("bring-up\n");
+	say("bring-up (%s, %s)\n", gXePlat->name, xePlatformHasVram(gXePlat) ? "discrete" : "integrated");
 	int err = firstBatchSetupOnly();
 	if (err) return err;
-	if (!bar2) bar2 = pci->mapDeviceMemoryWithRegister(0x18, kIOMapWriteCombineCache);
-	if (!bar2) return ENXIO;
+	const bool hasVram = xePlatformBar2IsVram(gXePlat);
+	if (hasVram) {
+		if (!bar2) bar2 = pci->mapDeviceMemoryWithRegister(0x18, kIOMapWriteCombineCache);
+		if (!bar2) return ENXIO;
+	}
 	if (!forcewake(true)) return ETIMEDOUT;
-	vramEnd = vramUsableEnd();
-	// rb7j: the GuC's UM queues at the top stay out of the BO allocator (set here too, in case no full GuC load came
-	// first; the GuC loads that follow use the same range)
-	if (gUsm && !gUmDpa) gUmDpa = umDpaFor(vramEnd);
-	if (gUsm && gUmDpa && gUmDpa < vramEnd) vramEnd = gUmDpa;
-	vramVisible = bar2->getLength() < vramEnd ? bar2->getLength() & ~0xffffull : vramEnd;
-	say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
-	wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
-	wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	if (hasVram) {
+		vramEnd = vramUsableEnd();
+		// rb7j: the GuC's UM queues at the top stay out of the BO allocator (set here too, in case no full GuC load came
+		// first; the GuC loads that follow use the same range)
+		if (gUsm && !gUmDpa) gUmDpa = umDpaFor(vramEnd);
+		if (gUsm && gUmDpa && gUmDpa < vramEnd) vramEnd = gUmDpa;
+		vramVisible = bar2->getLength() < vramEnd ? bar2->getLength() & ~0xffffull : vramEnd;
+		say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
+		wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS (BMG 20.01 only)
+		wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	} else {
+		vramEnd = vramVisible = 0;
+		if (xePlatformStolen(gXePlat) == XE_STOLEN_LMEMBAR_IGFX) {
+			IODeviceMemory *b2 = pci->getDeviceMemoryWithRegister(0x18);
+			const uint64_t b2Start = b2 ? b2->getPhysicalAddress() : 0;
+			const uint64_t b2Len = b2 ? b2->getLength() : 0;
+			const uint32_t ggc = rd(0x108040);
+			const uint64_t sr = (uint64_t)rd(STOLEN_RESERVED + 4) << 32 | rd(STOLEN_RESERVED);
+			const uint64_t psmi = gXePlat->mediaVerx100 >= 1300 && gXePlat->mediaVerx100 <= 2000
+				? ((uint64_t)rd(MEDIA_GT_GSI_OFFSET + 0x8810) << 32 | rd(MEDIA_GT_GSI_OFFSET + 0x880c))
+				: 0;
+			const XeStolenIgfx st = xeStolenDecodeIgfx(ggc, sr, b2Start, b2Len, psmi);
+			gStolen.init(st);
+			if (st.size) {
+				// Reserve any firmware-lit GOP display plane in stolen DSM so future stolen allocations never clobber it.
+				auto *gsm = reinterpret_cast<volatile uint64_t *>(bar0->getVirtualAddress() + 0x800000);
+				for (uint32_t p = 0; p < 4; p++) {
+					const uint32_t o = p * 0x1000, tc = rd(0x70008 + o), pc = rd(0x70180 + o);
+					if (!(tc & (1u << 31)) || !(pc & (1u << 31))) continue;
+					const uint32_t surf = rd(0x7019c + o) & ~0xfffu;
+					const uint32_t stride = (rd(0x70188 + o) & 0x7ffu) * 64u;
+					const uint32_t h = ((rd(0x70190 + o) >> 16) & 0x1fffu) + 1u;
+					const uint64_t pte = gsm[surf >> 12];
+					if ((pte & 3ull) == 3ull) {   // PRESENT | DM (stolen offset from GSMBASE)
+						const uint64_t dsmAddr = pte & ((1ull << 46) - 1) & ~0xfffull;
+						const uint64_t fbBytes = (uint64_t)stride * h;
+						if (dsmAddr >= st.gpuBase && fbBytes && dsmAddr - st.gpuBase + fbBytes <= st.size)
+							gStolen.reserve(dsmAddr - st.gpuBase, fbBytes);
+					}
+				}
+				say("stolen (LMEMBAR): BAR2 0x%llx (%llu MB), DSM %llu MB usable (WOPCM %u MB, reserved %llu KB)\n",
+					b2Start, b2Len >> 20, st.size >> 20, st.wopcmBytes >> 20, gStolen.usedBytes() >> 10);
+			} else {
+				say("stolen (LMEMBAR): decode failed (%s)\n", st.why ? st.why : "unknown");
+			}
+		}
+	}
 	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
 	gEuMask = rd(XELP_EU_ENABLE);
@@ -1765,9 +1800,10 @@ int IntelXe::bringUp() {
 	gL3Mask = 0;
 	for (uint32_t b = 0; b < 16; b++)
 		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
-	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
-	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
-	gFfMode = (rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
+	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP;
+	// VS_HIT_MAX_VALUE 25:20 = 0x3f is BMG-only (Wa_14021490052 / VS hit max tuning).
+	gFfMode = hasVram ? ((rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20)
+	                  : (rd(0x6210) | 1u << 16 | 1u << 15);
 	uint32_t c0 = rd(0xd00);             // RPM_CONFIG0 (xe_gt_clock_init)
 	static const uint32_t freq[] = {24000000, 19200000, 38400000, 25000000};
 	gRefClock = ((c0 >> 3) & 7) < 4 ? freq[(c0 >> 3) & 7] >> (3 - ((c0 >> 1) & 3)) : 0;
@@ -1778,10 +1814,12 @@ int IntelXe::bringUp() {
 	size_t sz = sizeof(gSysTotal);
 	sysctlbyname("hw.memsize", &gSysTotal, &sz, nullptr, 0);
 
-	IOLockLock(gResLock);
-	const bool vramOk = buddyInit(&gVis, vramUserStart, vramVisible) && buddyInit(&gHi, vramVisible, vramEnd);
-	IOLockUnlock(gResLock);
-	if (!vramOk) return ENOMEM;
+	if (hasVram) {
+		IOLockLock(gResLock);
+		const bool vramOk = buddyInit(&gVis, vramUserStart, vramVisible) && buddyInit(&gHi, vramVisible, vramEnd);
+		IOLockUnlock(gResLock);
+		if (!vramOk) return ENOMEM;
+	}
 	if (scratchInit()) return ENOMEM;
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
@@ -1790,7 +1828,7 @@ int IntelXe::bringUp() {
 	if (gIrqWanted && !irqOn) irqInit();
 	if (irqOn) irqGtEnable();   // also when IntelXeFB's display handler set the MSI up first
 	recordGolden();
-	vramClearInit();
+	if (hasVram) vramClearInit();
 	// xe_device_probe brings both GTs up: the media GT's GuC, HuC and SLPC now, so its VCS engines are listed from the
 	// first query (debug.intelxe.video=0 or -intelxe_novideo: not; a failure is retried by mediaUp, at most every 10 s).
 	if (gVideoWanted) {
@@ -2444,6 +2482,7 @@ static void deferReap() {
 // 4 KB at level 0 with the XE_PTE_PS64 hint on 64 KB-aligned 64 KB-contiguous runs (xe_pt_is_pte_ps64K).
 struct PtNode {
 	uint64_t dpa;
+	volatile uint64_t *cpu;     // CPU pointer to the 4 KB page table (BAR2 WC on BMG; system memory on integrated)
 	uint64_t e[512];            // shadow of the entries
 	PtNode **child;             // levels 1-4: the tables below (allocated with the first one)
 	uint16_t used;              // entries that are not this level's empty entry
@@ -2451,42 +2490,111 @@ struct PtNode {
 	bool scratch;               // its VM's (XeVm::scratch): what an empty entry is
 };
 
-struct PtSlab { uint64_t dpa; VBlock *blk; uint16_t mask; PtSlab *next; };   // 16 table pages in one 64 KB block
+struct PtSlab {
+	uint64_t dpa;
+	VBlock *blk;
+	IOBufferMemoryDescriptor *mem;
+	DmaMap dma;
+	uint64_t pageDpa[16];
+	volatile uint64_t *cpu;
+	uint16_t mask;
+	bool sys;
+	PtSlab *next;
+};   // 16 table pages in one 64 KB block
 static PtSlab *gPtSlabs;
 static uint32_t gPtPages;
 
-static bool ptPageAlloc(uint64_t *dpa) {
+static inline bool ptInSystem() { return xeMemKernelRegion(gXePlat, XE_KOBJ_PAGETABLE) == XE_MEM_SYSTEM; }
+static inline void ptSyncRange(volatile uint64_t *p, size_t bytes) {
+	if (ptInSystem()) flushRange(const_cast<uint64_t *>(p), bytes);
+	else asm volatile("sfence" : : : "memory");
+}
+
+static bool ptPageAlloc(uint64_t *dpa, volatile uint64_t **cpuOut) {
+	const bool sys = ptInSystem();
 	IOLockLock(gResLock);
 	PtSlab *sl = gPtSlabs;
-	while (sl && sl->mask == 0xffff) sl = sl->next;
+	while (sl && (sl->sys != sys || sl->mask == 0xffff)) sl = sl->next;
 	if (!sl) {
-		VBlock *b = buddyAlloc(&gVis, kVChunk, false, true);   // the whole window: kWinReserve is kept for this
-		sl = b ? static_cast<PtSlab *>(IOMallocZero(sizeof(PtSlab))) : nullptr;
-		if (!sl) {
-			gStats.ptFails++;
-			if (b) buddyFree(&gVis, b);
+		if (sys) {
 			IOLockUnlock(gResLock);
-			return false;
+			IOBufferMemoryDescriptor *mem = gDev->allocSys(kVChunk, false);
+			auto *nsl = mem ? static_cast<PtSlab *>(IOMallocZero(sizeof(PtSlab))) : nullptr;
+			bool ok = nsl && nsl->dma.map(mem);
+			if (ok) {
+				for (uint32_t k = 0; k < 16; k++) {
+					uint64_t pa = 0, run = 0;
+					if (!nsl->dma.lookup((uint64_t)k * 0x1000ull, &pa, &run) || (pa & 0xfff) ||
+						pa >= xePlatformDmaLimit(gXePlat)) {
+						ok = false;
+						break;
+					}
+					nsl->pageDpa[k] = pa;
+				}
+			}
+			if (!ok) {
+				if (nsl) { nsl->dma.unmap(); IOFree(nsl, sizeof(*nsl)); }
+				OSSafeReleaseNULL(mem);
+				IOLockLock(gResLock);
+				gStats.ptFails++;
+				IOLockUnlock(gResLock);
+				return false;
+			}
+			nsl->mem = mem;
+			nsl->cpu = static_cast<volatile uint64_t *>(mem->getBytesNoCopy());
+			nsl->sys = true;
+			flushRange(mem->getBytesNoCopy(), kVChunk);
+			IOLockLock(gResLock);
+			nsl->next = gPtSlabs;
+			gPtSlabs = nsl;
+			sl = nsl;
+		} else {
+			VBlock *b = buddyAlloc(&gVis, kVChunk, false, true);   // the whole window: kWinReserve is kept for this
+			sl = b ? static_cast<PtSlab *>(IOMallocZero(sizeof(PtSlab))) : nullptr;
+			if (!sl) {
+				gStats.ptFails++;
+				if (b) buddyFree(&gVis, b);
+				IOLockUnlock(gResLock);
+				return false;
+			}
+			sl->dpa = b->off;
+			sl->blk = b;
+			sl->cpu = vram64(b->off);
+			sl->next = gPtSlabs;
+			gPtSlabs = sl;
+			gVramUsed += kVChunk;
+			gVisibleUsed += kVChunk;
 		}
-		sl->dpa = b->off;
-		sl->blk = b;
-		sl->next = gPtSlabs;
-		gPtSlabs = sl;
-		gVramUsed += kVChunk;
-		gVisibleUsed += kVChunk;
 	}
 	const uint32_t i = (uint32_t)__builtin_ctz(~(uint32_t)sl->mask);
 	sl->mask |= (uint16_t)(1u << i);
 	gPtPages++;
-	*dpa = sl->dpa + i * 0x1000ull;
+	*dpa = sl->sys ? sl->pageDpa[i] : sl->dpa + i * 0x1000ull;
+	*cpuOut = sl->cpu + i * 512;
 	IOLockUnlock(gResLock);
 	return true;
 }
 
 static void ptPageFree(uint64_t dpa) {
+	IOBufferMemoryDescriptor *dropMem = nullptr;
+	PtSlab *dropSlab = nullptr;
 	IOLockLock(gResLock);
 	for (PtSlab **pp = &gPtSlabs; *pp; pp = &(*pp)->next) {
 		PtSlab *sl = *pp;
+		if (sl->sys) {
+			uint32_t idx = 16;
+			for (uint32_t k = 0; k < 16; k++)
+				if ((sl->mask & (1u << k)) && sl->pageDpa[k] == dpa) { idx = k; break; }
+			if (idx == 16) continue;
+			sl->mask &= (uint16_t)~(1u << idx);
+			gPtPages--;
+			if (!sl->mask) {
+				*pp = sl->next;
+				dropMem = sl->mem;
+				dropSlab = sl;
+			}
+			break;
+		}
 		if ((dpa & ~(kVChunk - 1)) != sl->dpa) continue;
 		sl->mask &= (uint16_t)~(1u << ((dpa - sl->dpa) / 0x1000));
 		gPtPages--;
@@ -2500,9 +2608,14 @@ static void ptPageFree(uint64_t dpa) {
 		break;
 	}
 	IOLockUnlock(gResLock);
+	if (dropSlab) {
+		dropSlab->dma.unmap();
+		OSSafeReleaseNULL(dropMem);
+		IOFree(dropSlab, sizeof(*dropSlab));
+	}
 }
 
-static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | 1ull << 3 | 1ull << 4; }   // PAT 3: VRAM page tables
+static uint64_t pdeOf(uint64_t dpa) { return xePdeEncode(dpa); }   // PAT 3: VRAM or CPU-WC/flushed system page tables
 
 // pte_encode_pat_index: PAT0 bit 3, PAT1 bit 4, PAT2 bit 7 on a 4 KB PTE / bit 12 on a huge leaf, PAT3 62, PAT4 61
 static uint64_t patBits(uint16_t pat, int level = 0) {
@@ -2522,9 +2635,10 @@ static uint64_t patBits(uint16_t pat, int level = 0) {
 // with no scratch). Mesa ANV asks for scratch by default (driconf anv_enable_scratch_page, default true), so the
 // Metal plugin's and the codecs' VMs keep it.
 static uint64_t gScratchL2, gScratchL3;
+static volatile uint64_t *gScratchL2Cpu, *gScratchL3Cpu;
 
-// A NULL leaf (XE_PTE_NULL, as DRM_XE_VM_BIND_FLAG_NULL binds write): huge (PS) at levels 1 and 2.
-static uint64_t nullLeaf(int level) { return 1ull << 9 | 1ull << 11 | 1ull << 4 | 2 | 1 | (level ? 1ull << 7 : 0); }
+// A NULL leaf (XE_PTE_NULL, as DRM_XE_VM_BIND_FLAG_NULL binds write): huge (PS) at levels 1 and 2; DM only on dGPU.
+static uint64_t nullLeaf(int level) { return xeNullLeafEncode(level, xePlatformHasVram(gXePlat)); }
 
 static uint64_t emptyEntry(int level, bool scratch) {
 	if (!scratch) return 0;
@@ -2536,10 +2650,11 @@ static uint64_t emptyEntry(int level, bool scratch) {
 static int scratchInit() {
 	for (int lvl = 2; lvl <= 3; lvl++) {
 		uint64_t &t = lvl == 2 ? gScratchL2 : gScratchL3;
-		if (!ptPageAlloc(&t)) return ENOMEM;
+		volatile uint64_t *&p = lvl == 2 ? gScratchL2Cpu : gScratchL3Cpu;
+		if (!ptPageAlloc(&t, &p)) return ENOMEM;
 		const uint64_t v = emptyEntry(lvl, true);
-		volatile uint64_t *p = vram64(t);
 		for (int i = 0; i < 512; i++) p[i] = v;
+		ptSyncRange(p, 4096);
 	}
 	return 0;
 }
@@ -2564,7 +2679,8 @@ static void ptSet(PtNode *n, uint32_t idx, uint64_t v) {
 	if (old == empty && v != empty) n->used++;
 	else if (old != empty && v == empty) n->used--;
 	n->e[idx] = v;
-	vram64(n->dpa)[idx] = v;
+	n->cpu[idx] = v;
+	if (ptInSystem()) flushRange(const_cast<uint64_t *>(&n->cpu[idx]), 8);
 }
 
 // A table at `level` whose entries stand for parent entry `from` (a huge leaf to split, or empty).
@@ -2579,25 +2695,21 @@ static PtNode *ptNodeNew(int level, uint64_t from, bool scratch) {
 		IOFree(n, sizeof(*n));
 		return nullptr;
 	}
-	if (!ptPageAlloc(&n->dpa)) {
+	if (!ptPageAlloc(&n->dpa, &n->cpu)) {
 		if (n->child) IOFree(n->child, 512 * sizeof(PtNode *));
 		IOFree(n, sizeof(*n));
 		return nullptr;
 	}
 	const bool split = level < 4 && isLeaf(from, level + 1) && from != emptyEntry(level + 1, scratch);
 	const uint64_t empty = emptyEntry(level, scratch);
-	volatile uint64_t *gpu = vram64(n->dpa);
+	volatile uint64_t *gpu = n->cpu;
 	for (uint32_t i = 0; i < 512; i++) {
 		n->e[i] = split ? leafChild(from, level + 1, i) : empty;
 		if (n->e[i] != empty) n->used++;
 		gpu[i] = n->e[i];
 	}
-	// rb8c: every entry out of the write-combining buffers before the caller writes the entry that links the table: WC
-	// stores to different lines may become visible in any order, and a walk by a running batch that met the new parent
-	// entry first would read the page's previous contents (an older table, or a BO's data: a CAT error). xe writes a new
-	// table well before the update that links it (xe_pt_stage_bind, then the commit), with locked operations between;
-	// here the two are back to back.
-	asm volatile("sfence" : : : "memory");
+	// rb8c: every entry out of the CPU caches / write-combining buffers before the caller links the new table.
+	ptSyncRange(gpu, 4096);
 	return n;
 }
 
@@ -4413,10 +4525,10 @@ static void ptWalkDump(const XeVm *vm, uint64_t va, const char *what) {
 	const PtNode *n = vm->top;
 	while (n && k > 0 && (size_t)k < sizeof(b)) {
 		const uint32_t lvl = n->level, i = (uint32_t)((va >> (12 + 9 * lvl)) & 511);
-		const uint64_t sh = n->e[i], gpu = vram64(n->dpa)[i];
+		const uint64_t sh = n->e[i], gpu = n->cpu[i];
 		const PtNode *c = n->child ? n->child[i] : nullptr;
 		k += snprintf(b + k, sizeof(b) - (size_t)k, " L%u[%u]", lvl, i);
-		if (sh != gpu) g2hLog("  walk %s: L%u[%u] of table 0x%llx: shadow 0x%llx, VRAM 0x%llx DIFFER\n", what, lvl, i, n->dpa, sh, gpu);
+		if (sh != gpu) g2hLog("  walk %s: L%u[%u] of table 0x%llx: shadow 0x%llx, GPU 0x%llx DIFFER\n", what, lvl, i, n->dpa, sh, gpu);
 		if (c && sh != pdeOf(c->dpa))
 			g2hLog("  walk %s: L%u[%u] 0x%llx does not name its table 0x%llx\n", what, lvl, i, sh, c->dpa);
 		if (!c) {
@@ -4432,12 +4544,12 @@ static void ptWalkDump(const XeVm *vm, uint64_t va, const char *what) {
 	g2hLog("%s\n", b);
 }
 
-// Every table of vm (at most 256 pages: each costs 512 uncached reads, ~0.5 ms): VRAM copy against the shadow, and each
+// Every table of vm (at most 256 pages: each costs 512 uncached reads, ~0.5 ms): GPU copy against the shadow, and each
 // child's PDE. Prints the count and the first few differences.
 static void ptVerifyNode(const PtNode *n, uint64_t base, uint32_t *pages, uint32_t *diffs) {
 	if (*pages >= 256) return;
 	(*pages)++;
-	volatile uint64_t *gpu = vram64(n->dpa);
+	volatile uint64_t *gpu = n->cpu;
 	const uint64_t span = xePtSpan(n->level);
 	for (uint32_t i = 0; i < 512; i++) {
 		const uint64_t sh = n->e[i], g = gpu[i];
@@ -8706,8 +8818,9 @@ static int pmCopyAll(bool toSys) {
 }
 
 static void ptRewrite(const PtNode *n) {
-	volatile uint64_t *gpu = vram64(n->dpa);
+	volatile uint64_t *gpu = n->cpu;
 	for (uint32_t i = 0; i < 512; i++) gpu[i] = n->e[i];
+	ptSyncRange(gpu, 4096);
 	if (n->child)
 		for (uint32_t i = 0; i < 512; i++)
 			if (n->child[i]) ptRewrite(n->child[i]);
@@ -8886,8 +8999,10 @@ int xeResume() {
 	lrcResumeRestore();   // before any queue is registered again (and before the migrate queue copies VRAM back)
 	// page tables from their shadows: the scratch tables, the migrate VM, every client VM
 	for (int lvl = 2; lvl <= 3; lvl++) {
-		volatile uint64_t *p = vram64(lvl == 2 ? gScratchL2 : gScratchL3);
+		volatile uint64_t *p = lvl == 2 ? gScratchL2Cpu : gScratchL3Cpu;
+		if (!p) continue;
 		for (int i = 0; i < 512; i++) p[i] = emptyEntry(lvl, true);
+		ptSyncRange(p, 4096);
 	}
 	if (gMigVm) ptRewrite(gMigVm->top);
 	IOLockLock(gClientsLock);
