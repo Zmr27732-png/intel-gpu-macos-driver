@@ -550,17 +550,12 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// one PTE per 4 KB page of a slot: contiguous from dpa, or through each run in order
 	void slotPtes(const Slot &sl, uint32_t g) {
 		// On LNL (integrated), scan-out buffers live in system memory: GGTT PTE has PRESENT + PAT 2 (WB 2-way coherent,
-		// bit 53), NO DM bit; Wa_22019338487 requires a Media GT GMD_ID write every 63 consecutive GSM PTE writes.
+		// bit 53), NO DM bit; pteW() applies Wa_22019338487 automatically on LNL.
 		const uint64_t fl = fIsLnl ? (1ull | (1ull << 53)) : fPteFlags;
-		uint32_t nwr = 0;
-		auto writeOne = [&](uint32_t ggtt, uint64_t v) {
-			pteW(ggtt, v);
-			if (fIsLnl && ++nwr == 63) { wr(0x380d8c, 0); nwr = 0; }
-		};
-		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) writeOne(g + (uint32_t)off, (sl.dpa + off) | fl); return; }
+		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, (sl.dpa + off) | fl); return; }
 		uint64_t at = 0;
 		for (uint32_t k = 0; k < sl.nRuns && at < sl.size; k++)
-			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) writeOne(g + (uint32_t)at, (sl.runs[k].dpa + off) | fl);
+			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) pteW(g + (uint32_t)at, (sl.runs[k].dpa + off) | fl);
 	}
 	Slot fSlot[kSlots] = {};
 	uint32_t fSlotGen = 0, fSlotNext = 0;
@@ -725,7 +720,12 @@ public:
 	void vrrModesSet(bool on) { gVrrModes = on; dispLock(); publishTimingRange(on); dispUnlock(); }
 	int vrrInfo(char *buf, int len);
 private:
-	void pteW(uint32_t ggtt, uint64_t v) { *(volatile uint64_t *)(fRegs + kGsm + (ggtt >> 12) * 8) = v; }
+	uint32_t fPteWaCnt = 0;
+	void pteW(uint32_t ggtt, uint64_t v) {
+		*(volatile uint64_t *)(fRegs + kGsm + (ggtt >> 12) * 8) = v;
+		// Wa_22019338487 (LNL): write Media GT GMD_ID every 63 consecutive GSM PTE writes to prevent MMIO stall.
+		if (fIsLnl && ++fPteWaCnt >= 63) { wr(0x380d8c, 0); fPteWaCnt = 0; }
+	}
 	uint32_t surfArmed() const { return rd(PLANE_SURF(fPipe)) & ~0xFFFu; }
 	uint32_t surfLive() const { return rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu; }
 	// Abandon the flip in flight (its frame will not be the one on the panel); vblFire reports it.
