@@ -172,7 +172,6 @@ static int scratchInit();
 static int recordGolden();
 static void vramClearInit();
 static void migQueueInit();
-static int sysCcsClear(XeBo *bo);
 
 // lnl M4: system-memory flat CCS kill switch / runtime mode (debug.intelxe.sys_flat_ccs):
 //   0 = off (no CCS clears, compressed PAT binds refused on integrated GPUs)
@@ -5625,7 +5624,7 @@ static void migQueueInit() {
 		}
 		say("migrate copy queue (integrated): BCS0 queue ready\n");
 	}
-	if (xePlatformSysFlatCcs(gXePlat) && gHasFlatCcs && gSysFlatCcs) sysCcsClearInit();
+	if (xePlatformSysCcs(gXePlat) && gHasFlatCcs && gSysFlatCcs) sysCcsClearInit();
 }
 
 // ─── BO moves (xe_bo_migrate / ttm_bo_validate + xe_migrate_copy, TTM eviction): BOs the CPU never maps live outside
@@ -11209,7 +11208,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					return ENOMEM;
 				}
 				flushRange(bo->sys->getBytesNoCopy(), g->size);
-				if (xeSysBoNeedsCcsClear(xePlatformSysFlatCcs(gXePlat), gHasFlatCcs, gSysFlatCcs != 0 && gSysCcsOk, false,
+				if (xeSysBoNeedsCcsClear(xePlatformSysCcs(gXePlat), gHasFlatCcs, gSysFlatCcs != 0 && gSysCcsOk, false,
 					bo->noComp, bo->caching)) {
 					if ((err = sysCcsClear(bo)) != 0) {
 						boPut(bo);
