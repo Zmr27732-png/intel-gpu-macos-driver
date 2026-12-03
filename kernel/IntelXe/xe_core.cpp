@@ -8593,10 +8593,40 @@ int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **p
 				if (va < b.addr || va + size > b.addr + b.range) continue;
 				XeBo *bo = b.bo;
 				const uint64_t off = b.off + (va - b.addr);
-				if (!bo || !bo->vram || bo->user || (!runs && !bo->contig)) err = ENOTSUP;   // system memory, or scattered for v1
-				else if (off + size > bo->size || ((bo->dpa + off) & 0xfff) || (size & 0xfff)) err = EINVAL;
+				const bool igfxSys = bo && !bo->vram && gXePlat && !gXePlat->isDgfx && runs && bo->sys;
+				if (!bo || (!bo->vram && !igfxSys) || bo->user || (!runs && !bo->contig)) err = ENOTSUP;   // system memory (dGFX), or scattered for v1
+				else if (off + size > bo->size || (bo->vram && ((bo->dpa + off) & 0xfff)) || (off & 0xfff) || (size & 0xfff)) err = EINVAL;
 				else if (bo->migrating) err = EBUSY;
-				else if (runs) {   // walk the blocks over [off, off + size)
+				else if (igfxSys) {   // integrated GPU (LNL): walk DMA physical segments of wired system BO over [off, off + size)
+					if (!bo->dma.n && !bo->dma.map(bo->sys)) err = EFAULT;
+					else {
+						uint32_t n = 0;
+						uint64_t left = size, o = off;
+						int derr = 0;
+						while (left) {
+							uint64_t pa = 0, run = 0;
+							if (!bo->dma.lookup(o, &pa, &run) || (pa & 0xfff) || run < 0x1000) { derr = EINVAL; break; }
+							const uint64_t len = run < left ? (run & ~0xfffull) : left;
+							if (n && n <= maxRuns && runs[n - 1].dpa + runs[n - 1].len == pa) runs[n - 1].len += len;
+							else {
+								if (n < maxRuns) runs[n] = {pa, len};
+								n++;
+							}
+							o += len;
+							left -= len;
+						}
+						*nRuns = n;
+						if (derr) err = derr;
+						else if (n > maxRuns) err = E2BIG;
+						else {
+							boGet(bo);
+							pinChange(bo, 1);
+							*dpa = runs[0].dpa;
+							*pin = bo;
+							err = 0;
+						}
+					}
+				} else if (runs) {   // walk the blocks over [off, off + size)
 					uint32_t n = 0;
 					uint64_t at = 0, left = size, o = off;
 					for (VBlock *bl = bo->blocks; bl && left; at += vblockSize(bl), bl = bl->link) {
@@ -9102,7 +9132,7 @@ int xeResume() {
 // writes, the CPU through BAR2), held by a kernel BO until freed; zeroed by the copy engine if asked (waited for).
 int xeDispVramAlloc(uint64_t size, uint32_t flags, uint64_t *dpa, void **cookie) {
 	if (!gDev->up) return ENXIO;
-	if (gXePlat && !gXePlat->hasVram) return ENOTSUP;
+	if (gXePlat && !gXePlat->isDgfx) return ENOTSUP;
 	if (!size || size > (1ull << 30)) return EINVAL;
 	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	if (!bo) return ENOMEM;
@@ -9893,9 +9923,22 @@ int xeSurfCopy(IntelXeSurfCopy *q) {
 // was dropped: NMXAccel pages them off when the CPU locks them or a frame is copied instead of flipped. The caller has
 // waited for the composite's GPU work (its mark).
 int xeCopyPinToPages(IntelXePinCopy *q) {
-	if (!q || q->version != INTELXE_SV_KABI_VERSION || !q->pin || !q->md || !svInit()) return EINVAL;
+	if (!q || q->version != INTELXE_SV_KABI_VERSION || !q->pin || !q->md) return EINVAL;
+	auto *bo = static_cast<XeBo *>(q->pin);
+	if (!bo->vram) {   // integrated GPU (LNL): scan-out BO already lives in wired system memory
+		if (!bo->sys || q->len > bo->size) { q->err = EINVAL; return EINVAL; }
+		auto *md = static_cast<IOMemoryDescriptor *>(q->md);
+		if (md->prepare() != kIOReturnSuccess) { q->err = EFAULT; return EFAULT; }
+		const IOByteCount wr = md->writeBytes(0, bo->sys->getBytesNoCopy(), q->len);
+		md->complete();
+		q->usec = 0;
+		q->err = wr == q->len ? 0 : EFAULT;
+		if (q->err) gSVSt.copyFail++; else gSVSt.pinPageoffs++;
+		return q->err;
+	}
+	if (!svInit()) return EINVAL;
 	uint64_t us = 0;
-	const int err = svCopyBo(static_cast<XeBo *>(q->pin), 0, static_cast<IOMemoryDescriptor *>(q->md), q->len, true, q->timeoutMs, &us);
+	const int err = svCopyBo(bo, 0, static_cast<IOMemoryDescriptor *>(q->md), q->len, true, q->timeoutMs, &us);
 	q->usec = us; q->err = err;
 	if (err) gSVSt.copyFail++; else { gSVSt.pinPageoffs++; gSVSt.copyUs += us; }
 	return err;

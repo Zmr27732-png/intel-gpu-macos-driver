@@ -1503,7 +1503,19 @@ int IntelXe::pcodeInitStatusLocked() {
 // aperture. SG_TILE_ADDR_RANGE0 bits 17:8 hold the tile's local memory in GB (xe_vram.c). rb7u: a card that does not
 // answer yet reads 0xffffffff (1023 GB in About This Mac on macOS 26): nothing is published from such a read.
 void IntelXe::publishVram() {
-	if (!xePlatformHasVram(gXePlat)) return;
+	if (!xePlatformHasVram(gXePlat)) {
+		// Integrated GPU (unified memory): publish half of system RAM as graphics memory so macOS
+		// System Information and Metal/OpenGL apps do not see the 19 MB GOP framebuffer size as VRAM.
+		uint64_t ram = 0;
+		size_t sz = sizeof(ram);
+		sysctlbyname("hw.memsize", &ram, &sz, nullptr, 0);
+		uint64_t bytes = (ram / 2) & ~((1ull << 20) - 1);
+		if (bytes < (1536ull << 20)) bytes = 1536ull << 20;
+		if (bytes > (32ull << 30)) bytes = 32ull << 30;
+		pci->setProperty("VRAM,totalsize", &bytes, sizeof(bytes));
+		pci->setProperty("VRAM,totalMB", (unsigned long long)(bytes >> 20), 32);
+		return;
+	}
 	if (!mapBar0()) return;
 	const uint32_t r = rd(SG_TILE_ADDR_RANGE0);
 	const uint64_t gb = (r >> 8) & 0x3ff;

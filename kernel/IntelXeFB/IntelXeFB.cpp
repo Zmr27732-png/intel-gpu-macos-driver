@@ -549,10 +549,18 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	struct Slot { bool used; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns; };
 	// one PTE per 4 KB page of a slot: contiguous from dpa, or through each run in order
 	void slotPtes(const Slot &sl, uint32_t g) {
-		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, (sl.dpa + off) | fPteFlags); return; }
+		// On LNL (integrated), scan-out buffers live in system memory: GGTT PTE has PRESENT + PAT 2 (WB 2-way coherent,
+		// bit 53), NO DM bit; Wa_22019338487 requires a Media GT GMD_ID write every 63 consecutive GSM PTE writes.
+		const uint64_t fl = fIsLnl ? (1ull | (1ull << 53)) : fPteFlags;
+		uint32_t nwr = 0;
+		auto writeOne = [&](uint32_t ggtt, uint64_t v) {
+			pteW(ggtt, v);
+			if (fIsLnl && ++nwr == 63) { wr(0x380d8c, 0); nwr = 0; }
+		};
+		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) writeOne(g + (uint32_t)off, (sl.dpa + off) | fl); return; }
 		uint64_t at = 0;
 		for (uint32_t k = 0; k < sl.nRuns && at < sl.size; k++)
-			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) pteW(g + (uint32_t)at, (sl.runs[k].dpa + off) | fPteFlags);
+			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) writeOne(g + (uint32_t)at, (sl.runs[k].dpa + off) | fl);
 	}
 	Slot fSlot[kSlots] = {};
 	uint32_t fSlotGen = 0, fSlotNext = 0;
@@ -1820,7 +1828,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		// linear surfaces: 64-byte stride units, 4 KB-aligned base (tgl_plane_min_alignment for linear on Xe2)
 		const bool runs = r->version >= 3 && r->runs && r->nRuns;
 		if (!r->width || !r->height || (r->pitch & 63) || r->pitch < r->width * 4 || r->size < need || r->size > kSlotSpan ||
-		    (!runs && (r->dpa & 0xFFF)) || (runs && r->nRuns > 4096))
+		    (!runs && (r->dpa & 0xFFF)) || (runs && r->nRuns > 8192))
 			return kIOReturnBadArgument;
 		NMXDpaRun *copy = nullptr;
 		if (runs) {   // validate and keep a copy: 4 KB aligned runs that cover the buffer
@@ -1867,15 +1875,16 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		// the firmware surface's PTE bits: present, XE_GGTT_PTE_DM (local memory) and its PAT index
 		slotPtes(sl, g);
 		(void)pte(g + (uint32_t)(size - 0x1000));   // posting read: the PTEs are in before the plane can be armed with them
-		// the thumbnail's view (contiguous buffers inside the BAR2 window only; otherwise it shows the firmware surface)
-		if (!sl.nRuns && sl.dpa + size <= fBarLen)
+		// the thumbnail's view (contiguous VRAM buffers inside the BAR2 window only; otherwise it shows the firmware surface)
+		if (!fIsLnl && !sl.nRuns && sl.dpa + size <= fBarLen)
 			if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + sl.dpa, (IOPhysicalLength)size)) { sl.cpu = m->map(kIOMapWriteCombineCache); m->release(); }
 		r->ggtt = g; r->gen = sl.gen;
 		const uint32_t nr = sl.nRuns ? sl.nRuns : 1;
 		dispUnlock();
 		static uint32_t logs;
-		if (logs++ < 12) FBLOG("scan-out slot %d: GGTT 0x%x -> VRAM 0x%llx (%llu KB in %u run%s) %ux%u pitch %u, PTE bits 0x%llx", i, g, sl.dpa,
-		                       size >> 10, nr, nr == 1 ? "" : "s", r->width, r->height, r->pitch, fPteFlags);
+		if (logs++ < 12) FBLOG("scan-out slot %d: GGTT 0x%x -> %s 0x%llx (%llu KB in %u run%s) %ux%u pitch %u, PTE bits 0x%llx", i, g,
+		                       fIsLnl ? "SYSMEM" : "VRAM", sl.dpa, size >> 10, nr, nr == 1 ? "" : "s", r->width, r->height, r->pitch,
+		                       fIsLnl ? (1ull | (1ull << 53)) : fPteFlags);
 		return kIOReturnSuccess;
 	}
 	case 1: {   // unmap
@@ -3623,8 +3632,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	char dummy[8];
 	if (fIsLnl) {
 		fScaling = false; fRates = false; fCommonRates = false;
-		fGammaAllowed = false; fVrrAllowed = false; fCurAllowed = false; fPipeBAllowed = false;
-		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (software cursor, no C20 modeset, copy scan-out)", devId);
+		fVrrAllowed = false; fCurAllowed = false; fPipeBAllowed = false;
+		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (pipe gamma + sysmem flips, software cursor, no C20 modeset)", devId);
 	}
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_noscale", dummy, sizeof(dummy))) { fScaling = false; FBLOG("scaled modes off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_norates", dummy, sizeof(dummy))) { fRates = false; FBLOG("other refresh rates off by boot-arg"); }
@@ -3653,9 +3662,9 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	vrrProbeCaps();
 	buildModes();
 	(void)ggttReserve(fSurf, (uint64_t)fRowBytes * fHeight, "the firmware's surface");
+	fSlotsOwned = ggttReserve(kSlotGgtt, (uint64_t)kSlotSpan * kSlots, "the scan-out slots");
+	fSlotsOk = fSlotsOwned >= 0;
 	if (!fIsLnl) {
-		fSlotsOwned = ggttReserve(kSlotGgtt, (uint64_t)kSlotSpan * kSlots, "the scan-out slots");
-		fSlotsOk = fSlotsOwned >= 0;
 		fCurOwned = ggttReserve(kCurGgtt, kCurBytes, "the cursor");
 		if (fCurOwned < 0) fCurAllowed = false;
 		fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
@@ -3755,8 +3764,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	// NMXAGDC offers the pipe gamma to IOPresentment only when this is published (debug.nmxagdc_gamma=1 as well)
 	if (fGammaAllowed) setProperty("IntelXeFBPipeGammaSize", (unsigned long long)kGammaSize, 32);
 	setProperty("IntelXeFBVram", fDpa, 64);
-	// On LNL (adopt-only GOP mode), omit IntelXeFBScanoutVersion so NMXAccel uses the copy-to-scanout path (nvScanoutInfo)
-	if (!fIsLnl) setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA runs), 4 (vblank phase)
+	setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA/sysmem runs), 4 (vblank phase)
 	publishFlipWait();
 	if (IODeviceMemory *sm = IODeviceMemory::withRange(fSurfPhys, (IOPhysicalLength)fRowBytes * fHeight)) {
 		fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
