@@ -170,7 +170,10 @@ static void eetOne(void *on) {
 	if (want != v) wrmsr64(0x1FC, want);
 }
 
+static void ensurePciMapped();
+
 static void apply(thread_call_param_t, thread_call_param_t) {
+	ensurePciMapped();
 	rendezvous(eetOne, eetOff ? (void *)1 : nullptr);
 	enabled = orgSetRatio != 0;   // the request is converted at XCPM's next write on each CPU
 	applied = 1;
@@ -188,8 +191,10 @@ struct HpmState {
 };
 static HpmState state;
 static IOMemoryMap *mchMap, *thermMap;
-static uint64_t mchPhys, thermPhys;
-static uint16_t thermDid, thermCmd;
+static uint64_t mchPhys, thermPhys, thermRawBar, tpmiPhys;
+static uint16_t thermDid, thermCmd, tpmiDid, tpmiCmd;
+static volatile SInt32 pciMapped;
+static int pl1MwOverride = 0, pl2MwOverride = 0;   // 0 = untouched (default); optional root-only runtime cap
 
 static void sampleOne(void *) {
 	const int c = cpuNumber();
@@ -204,13 +209,17 @@ static void sampleOne(void *) {
 	__sync_fetch_and_add(&state.ncpu, 1);
 }
 
-static void mapMchbar() {
+static void ensurePciMapped() {
+	if (pciMapped == 2) return;
+	if (!OSCompareAndSwap(0, 1, &pciMapped)) return;
 	OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"));
-	if (!it) return;
-	uint64_t mch = 0, therm = 0;
+	if (!it) { pciMapped = 0; return; }
+	uint64_t mch = 0, therm = 0, tpmi = 0;
+	uint32_t found = 0;
 	while (auto *o = it->getNextObject()) {
 		auto *d = OSDynamicCast(IOPCIDevice, o);
 		if (!d || d->getBusNumber() != 0) continue;
+		found++;
 		const uint8_t dev = d->getDeviceNumber(), fn = d->getFunctionNumber();
 		if (dev == 0 && fn == 0) {
 			const uint64_t v = ((uint64_t)d->configRead32(0x4C) << 32) | d->configRead32(0x48);
@@ -223,14 +232,27 @@ static void mapMchbar() {
 				const uint32_t lo = d->configRead32(0x10), hi = d->configRead32(0x14);
 				if (lo != 0xffffffffU && !(lo & 1U)) {
 					const uint64_t base = ((lo & 6U) == 4U) ? (((uint64_t)hi << 32) | (lo & ~0xFULL)) : (uint64_t)(lo & ~0xFULL);
+					thermRawBar = base;
 					if (base && (thermCmd & 2U)) therm = base;
+				}
+			}
+		} else if (dev == 10 && fn == 0) {
+			const uint16_t vid = d->configRead16(0x00);
+			if (vid == 0x8086) {
+				tpmiDid = d->configRead16(0x02);
+				tpmiCmd = d->configRead16(0x04);
+				const uint32_t lo = d->configRead32(0x10), hi = d->configRead32(0x14);
+				if (lo != 0xffffffffU && !(lo & 1U)) {
+					tpmi = ((lo & 6U) == 4U) ? (((uint64_t)hi << 32) | (lo & ~0xFULL)) : (uint64_t)(lo & ~0xFULL);
 				}
 			}
 		}
 	}
 	it->release();
+	if (!found) { pciMapped = 0; return; }   // PCI not enumerated yet: retry later
 	mchPhys = mch;
 	thermPhys = therm;
+	tpmiPhys = tpmi;
 	if (mch) {
 		if (auto *md = IOMemoryDescriptor::withPhysicalAddress(mch + 0x5000, 0x1000, kIODirectionIn)) {
 			mchMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
@@ -238,11 +260,12 @@ static void mapMchbar() {
 		}
 	}
 	if (therm) {
-		if (auto *md = IOMemoryDescriptor::withPhysicalAddress(therm + 0x5000, 0x1000, kIODirectionIn)) {
-			thermMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+		if (auto *md = IOMemoryDescriptor::withPhysicalAddress(therm + 0x5000, 0x1000, kIODirectionInOut)) {
+			thermMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
 			md->release();
 		}
 	}
+	pciMapped = 2;
 }
 
 static inline uint64_t mmioRd64(IOMemoryMap *m, uint32_t off) {
@@ -251,13 +274,93 @@ static inline uint64_t mmioRd64(IOMemoryMap *m, uint32_t off) {
 	return ((uint64_t)hi << 32) | lo;
 }
 
+static inline void mmioWr64(IOMemoryMap *m, uint32_t off, uint64_t v) {
+	auto *p = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + off);
+	p[0] = (uint32_t)v;
+	p[1] = (uint32_t)(v >> 32);
+}
+
 static inline uint32_t toMw(uint64_t raw, uint32_t pshift) {
 	return (uint32_t)((raw * 1000ULL) >> pshift);
 }
 
+static inline uint64_t mwToRaw(uint32_t mw, uint32_t pshift) {
+	return (((uint64_t)mw << pshift) + 500ULL) / 1000ULL;
+}
+
+static int applyPkgLimit(uint32_t newPl1Mw, uint32_t newPl2Mw) {
+	if (!rdmsrCarefully) return ENODEV;
+	ensurePciMapped();
+	uint64_t unit = 0, cur = 0;
+	if (!rdmsrSafe(0x606, unit) || !rdmsrSafe(0x610, cur)) return ENODEV;
+	if ((cur >> 63) & 1U) return EPERM;
+	const uint32_t pshift = (uint32_t)(unit & 0xFU);
+	uint64_t next = cur;
+	if (newPl1Mw) {
+		const uint64_t r1 = mwToRaw(newPl1Mw, pshift) & 0x7FFFULL;
+		next = (next & ~0x7FFFULL) | r1 | (1ULL << 15);
+		const uint32_t curP2 = toMw((next >> 32) & 0x7FFFULL, pshift);
+		if (curP2 < newPl1Mw) {
+			const uint64_t r2 = mwToRaw(newPl1Mw, pshift) & 0x7FFFULL;
+			next = (next & ~(0x7FFFULL << 32)) | (r2 << 32) | (1ULL << 47);
+		}
+	}
+	if (newPl2Mw) {
+		const uint64_t r2 = mwToRaw(newPl2Mw, pshift) & 0x7FFFULL;
+		next = (next & ~(0x7FFFULL << 32)) | (r2 << 32) | (1ULL << 47);
+	}
+	wrmsr64(0x610, next);
+	if (thermMap) {
+		const uint64_t mcur = mmioRd64(thermMap, 0x9A0);
+		if (!((mcur >> 63) & 1U)) {
+			uint64_t mnext = mcur ? mcur : next;
+			if (newPl1Mw) {
+				const uint64_t r1 = mwToRaw(newPl1Mw, pshift) & 0x7FFFULL;
+				mnext = (mnext & ~0x7FFFULL) | r1 | (1ULL << 15);
+				const uint32_t curP2 = toMw((mnext >> 32) & 0x7FFFULL, pshift);
+				if (curP2 < newPl1Mw) {
+					const uint64_t r2 = mwToRaw(newPl1Mw, pshift) & 0x7FFFULL;
+					mnext = (mnext & ~(0x7FFFULL << 32)) | (r2 << 32) | (1ULL << 47);
+				}
+			}
+			if (newPl2Mw) {
+				const uint64_t r2 = mwToRaw(newPl2Mw, pshift) & 0x7FFFULL;
+				mnext = (mnext & ~(0x7FFFULL << 32)) | (r2 << 32) | (1ULL << 47);
+			}
+			mmioWr64(thermMap, 0x9A0, mnext);
+		}
+	}
+	SYSLOG("hpm", "pkg limit updated: pl1=%u mW pl2=%u mW (msr 0x610: 0x%016llx -> 0x%016llx)",
+		newPl1Mw, newPl2Mw, (unsigned long long)cur, (unsigned long long)next);
+	return 0;
+}
+
+static int pl1Handler SYSCTL_HANDLER_ARGS {
+	int v = pl1MwOverride;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (v != 0 && (v < 8000 || v > 28000)) return EINVAL;
+	if (v > 0 && (err = applyPkgLimit((uint32_t)v, 0))) return err;
+	pl1MwOverride = v;
+	return 0;
+}
+
+static int pl2Handler SYSCTL_HANDLER_ARGS {
+	int v = pl2MwOverride;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (v != 0 && (v < 15000 || v > 37000)) return EINVAL;
+	if (v > 0 && (err = applyPkgLimit(0, (uint32_t)v))) return err;
+	pl2MwOverride = v;
+	return 0;
+}
+
 static int limitsHandler SYSCTL_HANDLER_ARGS {
 	if (!rendezvous || !cpuNumber || !rdmsrCarefully) return ENODEV;
-	char buf[1536];
+	ensurePciMapped();
+	char buf[1920];
 	size_t n = 0;
 	auto add = [&](int k) { if (k > 0) n = n + (size_t)k < sizeof(buf) ? n + (size_t)k : sizeof(buf) - 1; };
 	uint64_t unit = 0, pl4 = 0, pkg = 0, info = 0, psys = 0, coreR = 0, gfxR = 0, ringR = 0;
@@ -296,23 +399,30 @@ static int limitsHandler SYSCTL_HANDLER_ARGS {
 		add(snprintf(buf + n, sizeof(buf) - n, "MCHBAR (00:00.0) phys=0x%llx (unmapped)\n", (unsigned long long)mchPhys));
 	}
 	if (thermMap) {
-		const uint64_t rA0 = mmioRd64(thermMap, 0x9A0), r30 = mmioRd64(thermMap, 0x930), r98 = mmioRd64(thermMap, 0x998), rC0 = mmioRd64(thermMap, 0x9C0);
+		const uint64_t rA0 = mmioRd64(thermMap, 0x9A0), r30 = mmioRd64(thermMap, 0x930), r38 = mmioRd64(thermMap, 0x938);
+		const uint64_t r98 = mmioRd64(thermMap, 0x998), rB0 = mmioRd64(thermMap, 0x9B0), rB8 = mmioRd64(thermMap, 0x9B8);
+		const uint64_t rC0 = mmioRd64(thermMap, 0x9C0), rB18 = mmioRd64(thermMap, 0xB18);
 		const uint32_t tp1 = toMw(rA0 & 0x7FFFULL, pshift), tp2 = toMw((rA0 >> 32) & 0x7FFFULL, pshift);
 		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) did=0x%04x cmd=0x%04x phys=0x%llx 59A0=0x%016llx (PL1 %u.%03u W %s, PL2 %u.%03u W %s, lock=%u)\n",
 			thermDid, thermCmd, (unsigned long long)thermPhys, (unsigned long long)rA0,
 			tp1 / 1000U, tp1 % 1000U, (rA0 >> 15) & 1U ? "on" : "off",
 			tp2 / 1000U, tp2 % 1000U, (rA0 >> 47) & 1U ? "on" : "off", (unsigned)((rA0 >> 63) & 1U)));
-		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) 5930=0x%016llx 5998=0x%016llx 59C0=0x%016llx 58E0=0x%016llx\n",
-			(unsigned long long)r30, (unsigned long long)r98, (unsigned long long)rC0, (unsigned long long)mmioRd64(thermMap, 0x8E0)));
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) 5930=0x%016llx 5938=0x%016llx 5998=0x%016llx 59B0=0x%016llx\n",
+			(unsigned long long)r30, (unsigned long long)r38, (unsigned long long)r98, (unsigned long long)rB0));
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) 59B8=0x%016llx 59C0=0x%016llx 58E0=0x%016llx 5B18=0x%016llx\n",
+			(unsigned long long)rB8, (unsigned long long)rC0, (unsigned long long)mmioRd64(thermMap, 0x8E0), (unsigned long long)rB18));
 	} else {
-		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) did=0x%04x cmd=0x%04x phys=0x%llx (unmapped)\n",
-			thermDid, thermCmd, (unsigned long long)thermPhys));
+		add(snprintf(buf + n, sizeof(buf) - n, "THERM  (00:04.0) did=0x%04x cmd=0x%04x rawBar=0x%llx phys=0x%llx (unmapped)\n",
+			thermDid, thermCmd, (unsigned long long)thermRawBar, (unsigned long long)thermPhys));
 	}
+	add(snprintf(buf + n, sizeof(buf) - n, "TPMI   (00:0a.0) did=0x%04x cmd=0x%04x phys=0x%llx\n",
+		tpmiDid, tpmiCmd, (unsigned long long)tpmiPhys));
 	return SYSCTL_OUT(req, buf, n + 1);
 }
 
 static int stateHandler SYSCTL_HANDLER_ARGS {
 	if (!rendezvous || !cpuNumber) return ENODEV;
+	ensurePciMapped();
 	bzero(&state, sizeof(state));
 	state.version = 1;
 	rendezvous(sampleOne, nullptr);
@@ -356,6 +466,8 @@ SYSCTL_INT(_debug_hybridpm, OID_AUTO, hwp, CTLFLAG_RW, &hwpOn, 0, "convert XCPM 
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, autonomous, CTLFLAG_RW, &autonomous, 0, "1 = desired 0, the hardware picks the clock");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, epp, CTLFLAG_RW, &eppOverride, 0, "EPP override, -1 keeps XCPM's");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, eet_off, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, eetHandler, "I", "1 = energy-efficient turbo off");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl1_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl1Handler, "I", "optional PL1 mW override (0=untouched, 8000-28000)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl2_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl2Handler, "I", "optional PL2 mW override (0=untouched, 15000-37000)");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, route, CTLFLAG_RD, &route, 0, "0 not tried, 1 routed, 2 no symbol, 3 no match, 4 route failed");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, enabled, CTLFLAG_RD, &enabled, 0, "1 = the request is converted");
 SYSCTL_STRING(_debug_hybridpm, OID_AUTO, why, CTLFLAG_RD, why, sizeof(why), "state, or why it does nothing");
@@ -374,7 +486,6 @@ static void processKernel(KernelPatcher &patcher) {
 	const mach_vm_address_t base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
 	patcher.clearError();
 	if (!rendezvous || !cpuNumber || !base) { route = 2; return off("a kernel symbol is missing"); }
-	mapMchbar();
 	static const uint8_t pro[] = {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB};
 	static const uint8_t wr[] = {0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30};
 	mach_vm_address_t fn = 0;
@@ -394,6 +505,8 @@ static void processKernel(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hybridpm_autonomous);
 	sysctl_register_oid(&sysctl__debug_hybridpm_epp);
 	sysctl_register_oid(&sysctl__debug_hybridpm_eet_off);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pl1_mw);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pl2_mw);
 	uint64_t deadline;
 	if (thread_call_t t = thread_call_allocate(apply, nullptr)) {
 		clock_interval_to_deadline(20, kSecondScale, &deadline);
