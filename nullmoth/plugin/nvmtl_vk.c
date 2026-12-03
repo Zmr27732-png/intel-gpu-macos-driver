@@ -2907,7 +2907,7 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
     int mt = -1;
     for (uint32_t i = 0; i < g_memp.memoryTypeCount && mt < 0; i++)
         if ((allowed & (1u << i)) && (g_memp.memoryTypes[i].propertyFlags & want) == want
-            && (visible || !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) mt = (int)i;
+            && (visible || g_integrated || !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) mt = (int)i;
     if (mt < 0) { nvlog("scan-out: no %s memory type for the buffer", visible ? "DEVICE_LOCAL|HOST_VISIBLE" : "plain DEVICE_LOCAL"); pvkDestroyBuffer(g_dev, (VkBuffer)out->buf, NULL); out->buf = NULL; return -1; }
     struct nvmtl_wsi_memory_allocate_info wsi = { (VkStructureType)1000001003 /* VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA */, NULL, false, false };
     VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, visible ? NULL : &wsi, VK_NULL_HANDLE, (VkBuffer)out->buf };
