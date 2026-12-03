@@ -166,9 +166,9 @@ constexpr XePlatformDesc lnl() {   // lnl_desc
 	d.dmcFw = "i915/xe2lpd_dmc.bin";   // display 20.00
 	d.wa15015404425 = true;   // xe_device_wa_oob.rules: 15015404425 PLATFORM(LUNARLAKE)
 	// lnl_desc sets neither has_llc nor has_cached_pt: no shared LLC, CPU-WC page tables (xe_platform.h memory model)
-	d.missing = "Xe2_LPG integrated (20.04): experimental M2 integrated memory path; still missing userland sysmem BOs, "
-		"flat CCS in system memory, GSC/HuC media GT, and xe2lpd display; to try it boot with -intelxe_allow_lnl "
-		"(docs/design/DESIGN-lunar-lake.md)";
+	d.missing = "Xe2_LPG integrated (20.04): experimental M2-M4 integrated memory, system flat CCS, unified-memory "
+		"surfvram, and adopt-only eDP/HiDPI display; still missing GSC/HuC media GT and full xe2lpd modeset/backlight/sleep; "
+		"to try it boot with -intelxe_allow_lnl (docs/design/DESIGN-lunar-lake.md)";
 	d.testerBootArg = "intelxe_allow_lnl";
 	return mediaXelpmp(graphicsXe2(d));
 }
