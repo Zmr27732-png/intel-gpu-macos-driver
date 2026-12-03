@@ -113,6 +113,7 @@ public:
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
+	bool throttleRead(uint32_t *out);          // GT0_PERF_LIMIT_REASONS (0x1381a8), non-forcewake, takes gDevLock
 	XeEnergyMeter energy;   // card and package energy sums and average power (xe_pmt.h), under gPmtLock
 	// xe_pcode.c xe_pcode_read: one mailbox read under gPcodeLock, PCODE_DEFAULT_TIMEOUT_MS; ENODATA while asleep
 	int pcodeRead(uint32_t mbox, uint32_t *val0, uint32_t *val1);
