@@ -1529,6 +1529,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
+    // nvmtl_svpark: park reusable shared-VRAM IOSurface image + imported backing across per-frame wrappers
+    if (!_parent && _vramOn && !_svDemoted && _surf && _plane == 0 && _i.img && _vramBuf.buf && nvmtl_svpark_put_tex(self)) _vramOn = NO;
+    // nvmtl_privpark: park standalone 2D private VkImage to avoid per-frame xe_gem_create + sysCcsClear + VM_UNBIND
+    if (!_parent && !_viewParent && !_backBuf && !_heap && !_subHeap && !_shareable && !_vramOn && !_svDemoted
+        && _privParkable && !_rstate && _i.img && !_i.placed && !_i.sysmem) (void)nvmtl_privpark_put_tex(self);
     // svfix2: a VRAM-shared wrapper's image and imported backing live until every submission made so far has finished
     if (!_parent && _vramOn && _i.img && nvmtl_vk_defer_image_free(&_i, &_vramBuf)) _vramOn = NO;
     if (!_parent) nvmtl_vk_image_destroy(&_i);
@@ -1588,6 +1593,7 @@ void nvmtl_texture_demote(NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return;
     @synchronized (nvmtl_surface_sync(r)) { r->_vramOn = NO; r->_svDemoted = YES; }
+    nvmtl_svpark_drop_sid((uint32_t)IOSurfaceGetID(r->_surf));
     static unsigned n; if (n++ < 8 || n % 1000 == 0) nvlog("surface %u (%ux%u): demoted - copy-out path (%u so far)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, n);
 }
 // Per-IOSurface host-pointer imports (VK_EXT_external_memory_host; the B580 kernel turns one into
@@ -2098,7 +2104,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
     const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
-    if (marked == -2) { r->_vramOn = NO; r->_svDemoted = YES; static unsigned nd; if (nd++ < 8 || nd % 1000 == 0) nvlog("surface %u (%ux%u): demoted at surface-out - copied out from now on (%u so far)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, nd); }
+    if (marked == -2) { r->_vramOn = NO; r->_svDemoted = YES; nvmtl_svpark_drop_sid((uint32_t)IOSurfaceGetID(r->_surf)); static unsigned nd; if (nd++ < 8 || nd % 1000 == 0) nvlog("surface %u (%ux%u): demoted at surface-out - copied out from now on (%u so far)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, nd); }
     if (r->_vramOn && (dirtied || !marked)) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;

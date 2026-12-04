@@ -4239,6 +4239,7 @@ static void nvmtl_bindless_drain(void)
     g_hdef_n = k; g_hdef_drained += nr;
     pthread_mutex_unlock(&g_hdef_lock);
     for (uint32_t i = 0; i < nr; i++) nvmtl_vk_bindless_drop_now(ready[i]);
+    nvmtl_svpark_reap_periodic();
 }
 void nvmtl_vk_bindless_drop(uint32_t slot)
 {
