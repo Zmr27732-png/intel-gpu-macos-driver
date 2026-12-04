@@ -105,6 +105,27 @@ int main() {
 		check(xeEmitCopyCcsXe2(dw, 1ull << 48, true, 0x1000, false, 4096, 3) == 0, ">48b dst rejected");
 		check(xeEmitCopyCcsXe2(dw, 0x1000, true, 1ull << 48, false, 4096, 3) == 0, ">48b src rejected");
 	}
+	{
+		// Async multi-slot VA window invariants ([7 TB, 8 TB), 16 x 64 GiB, disjoint 1 GiB PDP subtrees)
+		const uint64_t base = 7ull << 40;
+		check(kXeCcsSlotCount == 16u, "slot count 16");
+		check(kXeCcsSlotStride == (1ull << 36), "slot stride 64 GiB");
+		check((kXeCcsSlotStride & ((1ull << 30) - 1)) == 0, "slot stride 1 GiB PDP aligned");
+		check((uint64_t)kXeCcsSlotCount * kXeCcsSlotStride == (1ull << 40), "16 slots span exactly 1 TB");
+		check(!xeCcsSlotFits(0), "0 bytes rejected");
+		check(xeCcsSlotFits(4096), "4 KiB fits");
+		check(xeCcsSlotFits(kXeCcsSlotStride), "64 GiB fits");
+		check(!xeCcsSlotFits(kXeCcsSlotStride + 4096), ">64 GiB rejected");
+		for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+			const uint64_t va = xeCcsSlotVa(base, i);
+			check(va >= base && va + kXeCcsSlotStride <= (8ull << 40), "slot inside [7TB, 8TB)");
+			check((va >> 48) == 0, "slot VA within 48-bit");
+			uint32_t dw[5] = {};
+			check(xeEmitCopyCcsXe2(dw, va, true, 6ull << 40, false, kXeCcsMaxChunkBytes, 3) == 5, "slot emit ok");
+			if (i > 0) check(va == xeCcsSlotVa(base, i - 1) + kXeCcsSlotStride, "slots strictly disjoint");
+		}
+		check(xeCcsSlotVa(base, kXeCcsSlotCount) == base, "slot index wraps cleanly");
+	}
 
 	printf("flatccs_test: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;

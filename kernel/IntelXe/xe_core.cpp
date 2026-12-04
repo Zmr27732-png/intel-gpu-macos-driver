@@ -178,11 +178,15 @@ static void migQueueInit();
 //   1 = kernel ready (clears WC !noComp sysmem BOs at GEM_CREATE; opt-in via NVMTL_IGPU_CCS=1) [default]
 //   2 = live runtime opt-in for WindowServer and apps when NVMTL_IGPU_CCS is unset
 int gSysFlatCcs = 1;
+int gSysFlatCcsAsync = 1;   // debug.intelxe.sys_flat_ccs_async: 1 = async multi-slot (default), 0 = sync single-slot
 static bool gSysCcsOk;
+static volatile SInt32 gCcsActiveN;
 static struct {
-	uint32_t clears, clearFails, compBinds, compRefused, tlbWaits, maxUs;
+	uint32_t clears, clearFails, compBinds, compRefused, tlbWaits, maxUs, asyncSubmits, slotStalls;
 	uint64_t clearBytes, us;
 } gSysCcsSt;
+static void sysCcsReap();
+static void sysCcsDrain();
 
 // VRAM for BOs: two buddies (xe_vram.cpp), the CPU-visible window [vramUserStart, vramVisible) and the rest
 // [vramVisible, vramEnd); gResLock. Below vramUserStart: firmware framebuffer, IntelXeFB's cursor image (DPA 0x1F00000 -
@@ -1691,12 +1695,13 @@ int xeFlatCcsDiag(char *out, size_t len) {
 	return snprintf(out, len,
 		"XE2_FLAT_CCS_BASE_RANGE: lower 0x%08x upper 0x%08x (XE2_FLAT_CCS_ENABLE=%u, %s)\n"
 		"sys_flat_ccs: mode %d, self-test %s, clears %u (%llu KB, mean %llu us, max %u us, fails %u), "
-		"comp binds %u (refused %u), put tlb waits %u\n",
+		"comp binds %u (refused %u), put tlb waits %u, async %d (submits %u, active %d, stalls %u)\n",
 		gFlatCcsLo, gFlatCcsHi, gFlatCcsLo & 1u, gHasFlatCcs ? "enabled" : "DISABLED",
 		gSysFlatCcs, gSysCcsOk ? "PASS" : "off/fail",
 		gSysCcsSt.clears, (unsigned long long)(gSysCcsSt.clearBytes >> 10),
 		(unsigned long long)(gSysCcsSt.clears ? gSysCcsSt.us / gSysCcsSt.clears : 0),
-		gSysCcsSt.maxUs, gSysCcsSt.clearFails, gSysCcsSt.compBinds, gSysCcsSt.compRefused, gSysCcsSt.tlbWaits);
+		gSysCcsSt.maxUs, gSysCcsSt.clearFails, gSysCcsSt.compBinds, gSysCcsSt.compRefused, gSysCcsSt.tlbWaits,
+		gSysFlatCcsAsync, gSysCcsSt.asyncSubmits, (int)gCcsActiveN, gSysCcsSt.slotStalls);
 }
 
 uint64_t IntelXe::vramUsableEnd() {
@@ -4755,6 +4760,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	tlbStallCheck();   // rb8d: jobs waiting on a bind fence whose invalidation the GuC never answered
 	xeTlbWordPublish();   // tlbinring: backstop (every site that moves the done seqnos publishes already)
 	deferReap();
+	sysCcsReap();      // lnl M4 async: unmap & seal completed system flat-CCS clear slots
 	ufAsyncRun();      // rb8e: bind user fences whose fence has signaled
 	bindPoke();        // rb8f: queued binds whose in-fences may have signaled
 	// Waiting jobs are looked at again when something they can wait for completes: every job completion interrupts and
@@ -4762,7 +4768,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	// re-runs on dma-fence callbacks. A 100 ms timer remains only as a net for a lost interrupt (1 ms polling without
 	// interrupts).
 	// lrmode: a pending LR cycle every 2 ms (min_run_period_lr_ms, a GuC that does not confirm)
-	if (pending || gUfaN || gBjN || gLrHead) {   // rb8e: pending bind user fences keep the net as well; rb8f: queued binds too
+	if (pending || gUfaN || gBjN || gLrHead || gCcsActiveN) {   // rb8e/rb8f/lnl-ccs: keep net armed while async work lives
 		uint64_t deadline;
 		clock_interval_to_deadline(gLrHead ? 2 : gDev->irqOn ? 100 : 1, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gWorkCall, deadline);
@@ -5063,7 +5069,7 @@ void xeIrqEvent(bool gtEvent) {
 	if (!gtEvent) return;
 	if (gJobTime && gJtEngBase) gJtIrqTs = jtNow(gJtEngBase);
 	wakeAll();
-	if (gSchedHead || gNDef || gUfaN) schedKick();
+	if (gSchedHead || gNDef || gUfaN || gCcsActiveN) schedKick();
 }
 
 // ─── queue teardown (guc_exec_queue_fini / __guc_exec_queue_destroy): closed queues go to the reaper thread call,
@@ -5429,13 +5435,250 @@ static void vramClearInit() {
 }
 
 // lnl M4: Clear hidden flat-CCS metadata for a new WC system-memory BO via XY_CTRL_SURF_COPY_BLT (direct kCcsZeroVa ->
-// indirect kCcsClearVa mapped with compressed PAT 12, followed by MI_FLUSH_DW_CCS), matching Linux xe_migrate_clear
-// (clear_only_system_ccs = true). Waits for the copy engine completion, then unmaps kCcsClearVa with an async ranged
-// TLB invalidation recorded in bo->ccsTlbSeq (awaited in boPut only if not yet done).
+// indirect rotating slot VA in [7 TB, 8 TB) mapped with compressed PAT 12, followed by MI_FLUSH_DW_CCS), matching Linux
+// xe_migrate_clear (clear_only_system_ccs = true).
+// Async multi-slot mode (debug.intelxe.sys_flat_ccs_async=1, default): uses 16 disjoint 64 GiB VA slots in gMigVm,
+// stores the BCS0 fence in bo->clear (propagated to vm->kern / VM_BIND out-fences / GEM_MMAP_OFFSET, identical to BMG
+// vramClear), returns immediately without waiting for BCS0, and unmaps/seals completed slots asynchronously via
+// sysCcsReap() on IRQ/worker wakeup or next clear.
+struct CcsClearSlot {
+	XeBo *bo;
+	uint64_t size;
+	XeFence fence;
+	BindCtx ctx;
+	uint32_t tlbSeq;
+	bool active;
+	bool timedOut;
+};
+static CcsClearSlot gCcsSlots[kXeCcsSlotCount];
+
+static void sysCcsPutList(XeBo **toPut, uint32_t nPut) {
+	for (uint32_t i = 0; i < nPut; i++) boPut(toPut[i]);
+}
+
+// Reap every completed slot under gCcsClearLock; caller calls sysCcsPutList outside gCcsClearLock.
+static void sysCcsReapLocked(XeBo **toPut, uint32_t *nPut) {
+	for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+		CcsClearSlot &s = gCcsSlots[i];
+		if (!s.active) continue;
+		if (!fenceSignaled(s.fence)) continue;
+		s.timedOut = false;
+		const uint64_t va = xeCcsSlotVa(kCcsClearVa, i);
+		IOLockLock(gMigPtLock);
+		vmUnmap(gMigVm, va, s.size, &s.ctx);
+		IOLockUnlock(gMigPtLock);
+		const uint32_t seq = migWindowSeal(&s.ctx, gMigVm);
+		s.tlbSeq = seq;
+		if (s.bo) {
+			if (seq && (!s.bo->ccsTlbSeq || (int32_t)(seq - s.bo->ccsTlbSeq) > 0)) s.bo->ccsTlbSeq = seq;
+			if (*nPut < kXeCcsSlotCount) toPut[(*nPut)++] = s.bo;
+			s.bo = nullptr;
+		}
+		s.size = 0;
+		s.active = false;
+		OSDecrementAtomic(&gCcsActiveN);
+	}
+}
+
+static void sysCcsReap() {
+	if (!gCcsActiveN || !gCcsClearLock || !gMigVm || !gMigPtLock) return;
+	XeBo *toPut[kXeCcsSlotCount];
+	uint32_t nPut = 0;
+	IOLockLock(gCcsClearLock);
+	sysCcsReapLocked(toPut, &nPut);
+	IOLockUnlock(gCcsClearLock);
+	sysCcsPutList(toPut, nPut);
+}
+
+static void sysCcsDrain() {
+	if (!gCcsClearLock || !gMigVm || !gMigPtLock) return;
+	for (uint32_t iter = 0; iter < kXeCcsSlotCount + 2; iter++) {
+		XeBo *toPut[kXeCcsSlotCount];
+		uint32_t nPut = 0;
+		XeFence waitFence = {0, ~0u, 0, 0};
+		uint32_t waitIdx = kXeCcsSlotCount;
+		IOLockLock(gCcsClearLock);
+		sysCcsReapLocked(toPut, &nPut);
+		for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+			if (gCcsSlots[i].active && !gCcsSlots[i].timedOut) {
+				waitFence = gCcsSlots[i].fence;
+				waitIdx = i;
+				break;
+			}
+		}
+		IOLockUnlock(gCcsClearLock);
+		sysCcsPutList(toPut, nPut);
+		if (waitIdx == kXeCcsSlotCount) break;
+		if (waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(waitFence); })) {
+			IOLockLock(gCcsClearLock);
+			if (gCcsSlots[waitIdx].active && gCcsSlots[waitIdx].fence.seqno == waitFence.seqno) {
+				gCcsSlots[waitIdx].timedOut = true;
+				gMigLate = waitFence;
+			}
+			IOLockUnlock(gCcsClearLock);
+			g2hLog("sys flat-CCS drain: slot %u did not complete within 2 s\n", waitIdx);
+			break;
+		}
+	}
+	uint32_t tlbSeqs[kXeCcsSlotCount];
+	uint32_t nTlb = 0;
+	IOLockLock(gCcsClearLock);
+	for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+		if (!gCcsSlots[i].active && gCcsSlots[i].tlbSeq && !tlbSeqDone(gCcsSlots[i].tlbSeq))
+			tlbSeqs[nTlb++] = gCcsSlots[i].tlbSeq;
+	}
+	IOLockUnlock(gCcsClearLock);
+	for (uint32_t i = 0; i < nTlb; i++) tlbWait(nullptr, tlbSeqs[i]);
+}
+
+static int sysCcsEmitSubmit(uint64_t va, uint64_t size, XeFence *lastOut) {
+	static constexpr uint32_t kMax = 1500;
+	auto *cmd = static_cast<uint32_t *>(IOMalloc(kMax * 4));
+	if (!cmd) return ENOMEM;
+	int err = 0;
+	uint32_t n = 0;
+	for (uint64_t off = 0; off < size && !err;) {
+		const uint32_t chunk = (uint32_t)(size - off > kXeCcsMaxChunkBytes ? kXeCcsMaxChunkBytes : size - off);
+		const uint32_t emitted = xeEmitCopyCcsXe2(cmd + n, va + off, true, kCcsZeroVa, false, chunk,
+			gXePlat->mocsUcIndex);
+		if (!emitted) { err = EINVAL; break; }
+		n += emitted;
+		off += chunk;
+		if (n + 5 > kMax || off >= size) {
+			err = queueSubmitKernel(gMigQ, 0, lastOut, cmd, n, kXeMiFlushDwCcs);
+			n = 0;
+		}
+	}
+	IOFree(cmd, kMax * 4);
+	return err;
+}
+
 static int sysCcsClear(XeBo *bo) {
 	if (!bo || bo->vram || !bo->sys || !bo->size) return EINVAL;
 	if (!gMigQ || !gMigVm || !gCcsZeroSys || !gCcsClearLock || !gMigPtLock) return ENXIO;
 	const uint64_t t0 = nowNs();
+
+	if (gSysFlatCcsAsync && xeCcsSlotFits(bo->size)) {
+		XeBo *toPut[kXeCcsSlotCount];
+		uint32_t nPut = 0;
+		uint32_t idx = kXeCcsSlotCount;
+		for (uint32_t attempt = 0; attempt < kXeCcsSlotCount + 2; attempt++) {
+			IOLockLock(gCcsClearLock);
+			if (!migLateDone()) {
+				IOLockUnlock(gCcsClearLock);
+				gSysCcsSt.clearFails++;
+				return EBUSY;
+			}
+			nPut = 0;
+			sysCcsReapLocked(toPut, &nPut);
+			for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+				if (!gCcsSlots[i].active && (!gCcsSlots[i].tlbSeq || tlbSeqDone(gCcsSlots[i].tlbSeq))) {
+					idx = i;
+					break;
+				}
+			}
+			if (idx < kXeCcsSlotCount) break;   // keep gCcsClearLock held into map+submit
+			gSysCcsSt.slotStalls++;
+			uint32_t waitTlb = 0;
+			XeFence waitFence = {0, ~0u, 0, 0};
+			uint32_t waitIdx = kXeCcsSlotCount;
+			for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+				if (!gCcsSlots[i].active && gCcsSlots[i].tlbSeq) { waitTlb = gCcsSlots[i].tlbSeq; break; }
+			}
+			if (!waitTlb) {
+				for (uint32_t i = 0; i < kXeCcsSlotCount; i++) {
+					if (!gCcsSlots[i].active || gCcsSlots[i].timedOut) continue;
+					if (waitIdx == kXeCcsSlotCount || (int32_t)(gCcsSlots[i].fence.seqno - waitFence.seqno) < 0) {
+						waitIdx = i;
+						waitFence = gCcsSlots[i].fence;
+					}
+				}
+			}
+			IOLockUnlock(gCcsClearLock);
+			sysCcsPutList(toPut, nPut);
+			nPut = 0;
+			if (waitTlb) {
+				tlbWait(nullptr, waitTlb);
+			} else if (waitIdx < kXeCcsSlotCount) {
+				if (waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(waitFence); })) {
+					IOLockLock(gCcsClearLock);
+					if (gCcsSlots[waitIdx].active && gCcsSlots[waitIdx].fence.seqno == waitFence.seqno) {
+						gCcsSlots[waitIdx].timedOut = true;
+						gMigLate = waitFence;
+					}
+					IOLockUnlock(gCcsClearLock);
+					gSysCcsSt.clearFails++;
+					g2hLog("sys flat-CCS async slot %u timed out waiting for BCS0\n", waitIdx);
+					return ETIMEDOUT;
+				}
+			} else {
+				gSysCcsSt.clearFails++;
+				return EBUSY;
+			}
+		}
+		if (idx >= kXeCcsSlotCount) {
+			gSysCcsSt.clearFails++;
+			return EBUSY;
+		}
+		// gCcsClearLock held, slot idx is inactive and its prior TLB invalidation has completed
+		CcsClearSlot &s = gCcsSlots[idx];
+		const uint64_t va = xeCcsSlotVa(kCcsClearVa, idx);
+		s.ctx = {};
+		s.ctx.clear = {0, ~0u, 0, 0};
+		s.tlbSeq = 0;
+		IOLockLock(gMigPtLock);
+		int err = vmMap(gMigVm, bo, 0, bo->size, va, kPatCompUC, 0, &s.ctx, true);
+		IOLockUnlock(gMigPtLock);
+		const bool mapped = (err == 0);
+		XeFence last = {0, ~0u, 0, 0};
+		if (!err) {
+			asm volatile("sfence" : : : "memory");
+			OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));
+			err = sysCcsEmitSubmit(va, bo->size, &last);
+		}
+		if (!err && last.slot != ~0u) {
+			boGet(bo);
+			s.bo = bo;
+			s.size = bo->size;
+			s.fence = last;
+			s.active = true;
+			s.timedOut = false;
+			OSIncrementAtomic(&gCcsActiveN);
+			bo->clear = last;
+			bo->ccsCleared = true;
+			const uint64_t us = (nowNs() - t0) / 1000;
+			gSysCcsSt.clears++;
+			gSysCcsSt.asyncSubmits++;
+			gSysCcsSt.clearBytes += bo->size;
+			gSysCcsSt.us += us;
+			if (us > gSysCcsSt.maxUs) gSysCcsSt.maxUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
+		} else {
+			bool late = false;
+			if (last.slot != ~0u &&
+				waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(last); })) {
+				late = true;
+				boGet(bo);
+				gMigLate = last;
+				g2hLog("sys flat-CCS async partial clear of %llu KB timed out: memory kept\n", bo->size >> 10);
+			}
+			if (mapped && !late) {
+				IOLockLock(gMigPtLock);
+				vmUnmap(gMigVm, va, bo->size, &s.ctx);
+				IOLockUnlock(gMigPtLock);
+				const uint32_t seq = migWindowSeal(&s.ctx, gMigVm);
+				s.tlbSeq = seq;
+				if (seq) bo->ccsTlbSeq = seq;
+			}
+			if (!err) err = EIO;
+			gSysCcsSt.clearFails++;
+		}
+		IOLockUnlock(gCcsClearLock);
+		sysCcsPutList(toPut, nPut);
+		return err;
+	}
+
+	// Synchronous single-slot fallback (debug.intelxe.sys_flat_ccs_async=0 or BO > 64 GiB)
+	if (gCcsActiveN || (gCcsSlots[0].tlbSeq && !tlbSeqDone(gCcsSlots[0].tlbSeq))) sysCcsDrain();
 	IOLockLock(gCcsClearLock);
 	if (!migLateDone()) {
 		IOLockUnlock(gCcsClearLock);
@@ -5452,24 +5695,8 @@ static int sysCcsClear(XeBo *bo) {
 	if (!err) {
 		asm volatile("sfence" : : : "memory");
 		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));   // next BCS0 job invalidates its TLB
-		static constexpr uint32_t kMax = 1500;
-		auto *cmd = static_cast<uint32_t *>(IOMalloc(kMax * 4));
-		if (!cmd) err = ENOMEM;
 		XeFence last = {0, ~0u, 0, 0};
-		uint32_t n = 0;
-		for (uint64_t off = 0; cmd && off < bo->size && !err;) {
-			const uint32_t chunk = (uint32_t)(bo->size - off > kXeCcsMaxChunkBytes ? kXeCcsMaxChunkBytes : bo->size - off);
-			const uint32_t emitted = xeEmitCopyCcsXe2(cmd + n, kCcsClearVa + off, true, kCcsZeroVa, false, chunk,
-				gXePlat->mocsUcIndex);
-			if (!emitted) { err = EINVAL; break; }
-			n += emitted;
-			off += chunk;
-			if (n + 5 > kMax || off >= bo->size) {
-				err = queueSubmitKernel(gMigQ, 0, &last, cmd, n, kXeMiFlushDwCcs);
-				n = 0;
-			}
-		}
-		if (cmd) IOFree(cmd, kMax * 4);
+		err = sysCcsEmitSubmit(kCcsClearVa, bo->size, &last);
 		if (last.slot != ~0u &&
 			waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(last); })) {
 			err = ETIMEDOUT;
@@ -5531,23 +5758,30 @@ static void sysCcsClearInit() {
 	}
 	static constexpr uint64_t kTestBytes = 0x10000;   // 64 KB
 	static constexpr uint64_t kPat = 0x1122334455667788ull;
-	XeBo src = {}, dst = {};
-	src.refs = 1; src.size = kTestBytes; src.caching = DRM_XE_GEM_CPU_CACHING_WC;
-	dst.refs = 1; dst.size = kTestBytes; dst.caching = DRM_XE_GEM_CPU_CACHING_WB;
-	src.sys = gDev->allocSys(kTestBytes, false);
+	auto *src = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+	XeBo dst = {};
+	if (!src) { say("sys flat-CCS init: alloc test BO failed\n"); return; }
+	src->refs = 1; src->size = kTestBytes; src->caching = DRM_XE_GEM_CPU_CACHING_WC; src->clear = {0, ~0u, 0, 0};
+	dst.refs = 1; dst.size = kTestBytes; dst.caching = DRM_XE_GEM_CPU_CACHING_WB; dst.clear = {0, ~0u, 0, 0};
+	src->sys = gDev->allocSys(kTestBytes, false);
 	dst.sys = gDev->allocSys(kTestBytes, false);
-	int err = (!src.sys || !dst.sys) ? ENOMEM : 0;
-	if (!err && (!src.dma.map(src.sys) || !dst.dma.map(dst.sys))) err = ENOMEM;
+	int err = (!src->sys || !dst.sys) ? ENOMEM : 0;
+	if (!err && (!src->dma.map(src->sys) || !dst.dma.map(dst.sys))) err = ENOMEM;
 	uint32_t badSrc = 0, badDst = 0;
 	bool late = false;
 	if (!err) {
-		auto *sp = static_cast<uint64_t *>(src.sys->getBytesNoCopy());
+		auto *sp = static_cast<uint64_t *>(src->sys->getBytesNoCopy());
 		auto *dp = static_cast<uint64_t *>(dst.sys->getBytesNoCopy());
 		for (uint64_t i = 0; i < kTestBytes / 8; i++) { sp[i] = kPat; dp[i] = 0; }
 		flushRange(sp, kTestBytes);
 		flushRange(dp, kTestBytes);
-		err = sysCcsClear(&src);
-		if (err == ETIMEDOUT) late = true;
+		err = sysCcsClear(src);
+		if (!err) {
+			sysCcsDrain();
+			if (!fenceSignaled(src->clear)) { err = ETIMEDOUT; late = true; }
+		} else if (err == ETIMEDOUT) {
+			late = true;
+		}
 		if (!err) {
 			flushRange(sp, kTestBytes);
 			for (uint64_t i = 0; i < kTestBytes / 8; i++) if (sp[i] != kPat) badSrc++;
@@ -5558,7 +5792,7 @@ static void sysCcsClearInit() {
 			const uint64_t srcVa = kCcsClearVa, dstVa = kCcsClearVa + (1ull << 20);
 			bool srcMapped = false, dstMapped = false;
 			IOLockLock(gMigPtLock);
-			if ((err = vmMap(gMigVm, &src, 0, kTestBytes, srcVa, kPatCompUC, 0, &ctx, true)) == 0) srcMapped = true;
+			if ((err = vmMap(gMigVm, src, 0, kTestBytes, srcVa, kPatCompUC, 0, &ctx, true)) == 0) srcMapped = true;
 			if (!err && (err = vmMap(gMigVm, &dst, 0, kTestBytes, dstVa, 2, 0, &ctx, true)) == 0) dstMapped = true;
 			IOLockUnlock(gMigPtLock);
 			if (!err) {
@@ -5601,15 +5835,16 @@ static void sysCcsClearInit() {
 		}
 	}
 	if (!late) {
-		if (src.ccsTlbSeq && !tlbSeqDone(src.ccsTlbSeq)) tlbWait(nullptr, src.ccsTlbSeq);
-		src.dma.unmap();
+		if (src->ccsTlbSeq && !tlbSeqDone(src->ccsTlbSeq)) tlbWait(nullptr, src->ccsTlbSeq);
+		src->dma.unmap();
 		dst.dma.unmap();
-		OSSafeReleaseNULL(src.sys);
+		OSSafeReleaseNULL(src->sys);
 		OSSafeReleaseNULL(dst.sys);
+		IOFree(src, sizeof(*src));
 	}
 	gSysCcsOk = !err && !badSrc && !badDst;
-	say("sys flat-CCS self-test (XY_CTRL_SURF_COPY_BLT + PAT 12 round-trip): err %d, badSrc %u, badDst %u -> %s (mode %d)\n",
-		err, badSrc, badDst, gSysCcsOk ? "PASS" : "FAILED (disabled)", gSysFlatCcs);
+	say("sys flat-CCS self-test (XY_CTRL_SURF_COPY_BLT + PAT 12 round-trip): err %d, badSrc %u, badDst %u -> %s (mode %d, async %d)\n",
+		err, badSrc, badDst, gSysCcsOk ? "PASS" : "FAILED (disabled)", gSysFlatCcs, gSysFlatCcsAsync);
 }
 
 // Integrated GPUs (LNL, !hasVram): initialize the migrate VM (no VRAM identity map) and BCS0 copy queue for Tile4
@@ -7880,7 +8115,7 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 			}
 			int err = vmBindRange(vm, bo, op.obj_offset, op.addr, op.range, op.pat_index, op.flags, ctx, bo ? op.obj : 0);
 			// all clears are on the one migrate queue: the highest seqno covers the others
-			if (!err && bo && bo->vram && !fenceSignaled(bo->clear) &&
+			if (!err && bo && (bo->vram || bo->ccsCleared) && !fenceSignaled(bo->clear) &&
 				(ctx->clear.slot == ~0u || (int32_t)(bo->clear.seqno - ctx->clear.seqno) > 0))
 				ctx->clear = bo->clear;
 			return err;
@@ -9204,6 +9439,7 @@ int xeSuspend() {
 		IOLockUnlock(gSchedLock);
 		wakeAll();
 	}
+	sysCcsDrain();   // finish & unmap any in-flight async system flat-CCS clears before sleep
 	// The media GT's queues are idle now as well (or banned above): they are registered again with the media GuC at
 	// resume (xe_guc_submit_start on every GT), not banned; only a media GuC that does not come back bans them.
 	// every VRAM BO: the clients' handles and bindings, under every client's lock (no ioctl runs while they are held)
@@ -11230,7 +11466,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			bo->purgeTrack = true;
 			bo->purgeState = kMadvWillneed;
 			// a BO private to a VM (vm_id: it shares the VM's dma-resv in xe) puts its clear in the VM's KERNEL slot at once
-			if (g->vm_id && bo->vram) vmKernAdd(static_cast<XeVm *>(c->vms.get(g->vm_id)), bo->clear);
+			if (g->vm_id && (bo->vram || bo->ccsCleared)) vmKernAdd(static_cast<XeVm *>(c->vms.get(g->vm_id)), bo->clear);
 			g->handle = c->bos.add(bo);
 			if (!g->handle) {
 				boPut(bo);
@@ -11342,6 +11578,15 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
+				if (!fenceSignaled(bo->clear)) {
+					boGet(bo);
+					const XeFence clr = bo->clear;
+					err = waitUntil(c, (int64_t)(nowNs() + 5000000000ull), kWaitClear, [&] { return fenceSignaled(clr); });
+					const bool closed = c->bos.get(m->handle) != bo && !c->bos.find(bo);
+					boPut(bo);
+					if (err) return err;
+					if (closed) return ENOENT;
+				}
 				// On integrated GPUs (LNL), set bit 63 for WC system BOs so xemac_mmap requests kIOMapWriteCombineCache.
 				const bool sysWc = !xePlatformSysAlwaysCoherent(gXePlat) && bo->caching == DRM_XE_GEM_CPU_CACHING_WC;
 				m->offset = (uint64_t)m->handle << 12 | (sysWc ? 1ull << 63 : 0);
@@ -11864,7 +12109,7 @@ void xeCoreFini() {
 	}
 	gUfaTail = &gUfaHead;
 	gUfaN = 0;
-	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gMoveLock, &gFaultLock, &gNameLock,
+	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gMoveLock, &gMigPtLock, &gCcsClearLock, &gFaultLock, &gNameLock,
 		&gSyncLock, &gUfaLock, &gBjLock, &gSlpcSnapLock};
 	for (IOLock **l : locks)
 		if (*l) {

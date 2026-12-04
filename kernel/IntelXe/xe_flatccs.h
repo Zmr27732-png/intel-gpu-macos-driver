@@ -13,6 +13,18 @@ static constexpr uint16_t kXeCpuCachingWc = 2;
 static constexpr uint32_t kXeCcsMaxChunkBytes = 4u << 20;
 // Direct CCS source size for one max chunk: 4 MiB / 512 = 8 KiB; 16 KiB keeps generous 4-page alignment.
 static constexpr uint32_t kXeCcsZeroBufBytes = 16u << 10;
+// Rotating VA windows in gMigVm [7 TB, 8 TB) for async multi-slot sysCcsClear: 16 slots x 64 GiB = 1 TB.
+// Each 64 GiB stride is a multiple of 1 GiB (PDP entry), so concurrent slots own completely disjoint PD/PT subtrees.
+static constexpr uint32_t kXeCcsSlotCount = 16u;
+static constexpr uint64_t kXeCcsSlotStride = 1ull << 36;
+
+static inline uint64_t xeCcsSlotVa(uint64_t baseVa, uint32_t idx) {
+	return baseVa + (uint64_t)(idx % kXeCcsSlotCount) * kXeCcsSlotStride;
+}
+
+static inline bool xeCcsSlotFits(uint64_t boSize) {
+	return boSize > 0 && boSize <= kXeCcsSlotStride;
+}
 // Linux instructions/xe_mi_commands.h: MI_FLUSH_DW_CCS = REG_BIT(16).
 static constexpr uint32_t kXeMiFlushDwCcs = 1u << 16;
 // Linux instructions/xe_gpu_commands.h: XY_CTRL_SURF_COPY_BLT = (2 << 29) | (0x48 << 22) | 3.
