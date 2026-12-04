@@ -158,7 +158,7 @@ int main(void) {
     nvmtl_privpark_table pt;
     nvmtl_privpark_ent pdead[NVMTL_PRIVPARK_SLOTS + 4], pout;
     nvmtl_privpark_init(&pt);
-    nvmtl_privpark_key pk1 = { 2880, 1800, 44, 4, 0, 1 };
+    nvmtl_privpark_key pk1 = { 2880, 1800, 44, 4, 0, 1, 0, 1, 0 };
     nvmtl_privpark_ent pe1 = { pk1, 20736000, 0, 501 };
     nvmtl_privpark_ent pe2 = { pk1, 20736000, 0, 502 };
     nd = 0;
@@ -172,9 +172,31 @@ int main(void) {
     CHECK(nvmtl_privpark_take_locked(&pt, &pk1, now + 1500, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 501, "priv LIFO hit 501");
     CHECK(pt.count == 0 && pt.bytes == 0, "priv empty");
 
+    /* 8. privpark depth & MSAA isolation */
+    nvmtl_privpark_key pkd1 = { 512, 512, 126, 0, 0, 0, 1, 1, 2 };
+    nvmtl_privpark_key pkd4 = { 512, 512, 126, 0, 0, 0, 1, 4, 2 };
+    nvmtl_privpark_key pkds = { 512, 512, 126, 0, 0, 0, 1, 1, 6 };
+    nvmtl_privpark_key pkc4 = { 512, 512, 44,  4, 0, 0, 0, 4, 0 };
+    nvmtl_privpark_ent ed1 = { pkd1, 1048576, 0, 701 };
+    nvmtl_privpark_ent ed4 = { pkd4, 4194304, 0, 702 };
+    nvmtl_privpark_ent ec4 = { pkc4, 4194304, 0, 703 };
+    nd = 0;
+    CHECK(nvmtl_privpark_put_locked(&pt, &ed1, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "depth 1x put");
+    CHECK(nvmtl_privpark_put_locked(&pt, &ed4, now + 100, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "depth 4x put");
+    CHECK(nvmtl_privpark_put_locked(&pt, &ec4, now + 200, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "color 4x put");
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkds, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "depth aspect mismatch");
+    nvmtl_privpark_key pkc1 = pkc4; pkc1.samples = 1;
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkc1, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "color samples mismatch");
+    nvmtl_privpark_key pkd_as_c = pkd1; pkd_as_c.depth = 0;
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkd_as_c, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "depth vs color mismatch");
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkd4, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 702, "depth 4x hit");
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkc4, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 703, "color 4x hit");
+    CHECK(nvmtl_privpark_take_locked(&pt, &pkd1, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 701, "depth 1x hit");
+    CHECK(pt.count == 0 && pt.bytes == 0, "depth/msaa empty");
+
     /* privpark idle expiry + byte LRU */
     pt.max_bytes = 50000000;
-    nvmtl_privpark_key pk2 = { 1440, 900, 44, 4, 0, 1 };
+    nvmtl_privpark_key pk2 = { 1440, 900, 44, 4, 0, 1, 0, 1, 0 };
     nvmtl_privpark_ent pa = { pk1, 25000000, 0, 601 };
     nvmtl_privpark_ent pb = { pk2, 25000000, 0, 602 };
     nvmtl_privpark_ent pc = { pk2, 30000000, 0, 603 };

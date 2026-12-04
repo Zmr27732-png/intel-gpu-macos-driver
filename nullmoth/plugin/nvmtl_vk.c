@@ -10054,6 +10054,99 @@ int nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *h
     return 0;
 }
 
+/* Pooled host-visible staging ring for tiny IOSurfaces (<= 128 KiB on unified memory):
+   permanently mapped & VM_BOUND once per slot (at most 32 x 128 KiB = 4 MiB) so Chromium/Electron's
+   120/s transient 64 KiB overlays avoid surfvram adopt/import, userptr VM_BIND, and GuC TLB storms. */
+#define NVMTL_TINY_STAGE_MAX   (131072u)
+#define NVMTL_TINY_STAGE_SLOTS (32u)
+typedef struct {
+    nvk_buffer buf;
+    int in_use;
+} nvmtl_tiny_stage_slot;
+static pthread_mutex_t g_tiny_stage_lk = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_tiny_stage_slot g_tiny_stage[NVMTL_TINY_STAGE_SLOTS];
+
+void *nvmtl_vk_tiny_stage_acquire(size_t bytes)
+{
+    if (!bytes || bytes > NVMTL_TINY_STAGE_MAX || g_state != 1) return NULL;
+    nvmtl_tiny_stage_slot *slot = NULL;
+    int need_alloc = 0;
+    pthread_mutex_lock(&g_tiny_stage_lk);
+    for (unsigned i = 0; i < NVMTL_TINY_STAGE_SLOTS; i++) {
+        if (!g_tiny_stage[i].in_use && g_tiny_stage[i].buf.buf && g_tiny_stage[i].buf.map) {
+            g_tiny_stage[i].in_use = 1;
+            slot = &g_tiny_stage[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (unsigned i = 0; i < NVMTL_TINY_STAGE_SLOTS; i++) {
+            if (!g_tiny_stage[i].in_use && !g_tiny_stage[i].buf.buf) {
+                g_tiny_stage[i].in_use = 1;
+                slot = &g_tiny_stage[i];
+                need_alloc = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tiny_stage_lk);
+    if (!slot) return NULL;
+    if (need_alloc) {
+        nvk_buffer b = {0};
+        if (nvmtl_vk_buffer_create(NVMTL_TINY_STAGE_MAX, 1, &b) != 0 || !b.buf || !b.map) {
+            if (b.buf) nvmtl_vk_buffer_destroy(&b);
+            pthread_mutex_lock(&g_tiny_stage_lk);
+            slot->in_use = 0;
+            pthread_mutex_unlock(&g_tiny_stage_lk);
+            return NULL;
+        }
+        pthread_mutex_lock(&g_tiny_stage_lk);
+        slot->buf = b;
+        pthread_mutex_unlock(&g_tiny_stage_lk);
+    }
+    return slot;
+}
+
+void nvmtl_vk_tiny_stage_release(void *p)
+{
+    if (!p) return;
+    nvmtl_tiny_stage_slot *slot = (nvmtl_tiny_stage_slot *)p;
+    pthread_mutex_lock(&g_tiny_stage_lk);
+    slot->in_use = 0;
+    pthread_mutex_unlock(&g_tiny_stage_lk);
+}
+
+void *nvmtl_vk_tiny_stage_map(void *p)
+{
+    nvmtl_tiny_stage_slot *slot = (nvmtl_tiny_stage_slot *)p;
+    return slot ? slot->buf.map : NULL;
+}
+
+int nvmtl_vk_cmd_image_to_tiny_stage(nvk_cmdbuf *c, nvk_image *img, void *p)
+{
+    nvmtl_tiny_stage_slot *slot = (nvmtl_tiny_stage_slot *)p;
+    if (!c || !c->cb || c->in_rp || !img || !img->img || !slot || !slot->buf.buf || !slot->buf.map) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
+    const size_t bytes = (size_t)cols * (size_t)rows * bpp;
+    if (!bytes || bytes > slot->buf.size) return -1;
+    nvmtl_vk_image_upload_barrier(img);
+    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
+    img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    pvkCmdCopyImageToBuffer(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)slot->buf.buf, 1, &bic);
+    VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 1, &after, 0, NULL, 0, NULL);
+    return 0;
+}
+
 static int nvmtl_copy_has_image(const char *what, const nvk_image *img)
 {
     if (img && img->img) return 1;
@@ -10268,6 +10361,51 @@ int nvmtl_vk_image_write_host_buf_isync(nvk_queue *q, nvk_image *img, nvk_buffer
     au->rel = rel; au->relctx = ctx; au->img = img;
     /* left in flight: queue order and the barrier above put it before every later draw that samples img */
     if (nvmtl_vk_submit_begin_at(c, &au->infl, "surface upload (imported pages, implicit sync)")) { free(au); if (rel) rel(ctx); return -1; }
+    nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
+    pthread_mutex_lock(&g_aulist_mutex); au->next = g_aulist; g_aulist = au; au->listed = 1; pthread_mutex_unlock(&g_aulist_mutex);
+    return 0;
+}
+
+int nvmtl_vk_image_write_tiny_async(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
+{
+    if (!q || !img || !img->img || !src || g_state != 1) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
+    const size_t tight = (size_t)cols * bpp;
+    if (!tight || !rows || row_bytes < tight) return -1;
+    const size_t bytes = tight * (size_t)rows;
+    if (!bytes || bytes > NVMTL_TINY_STAGE_MAX) return -1;
+    nvmtl_vk_asyncup_reap();
+    nvmtl_vk_image_upload_barrier(img);
+    nvmtl_tiny_stage_slot *slot = (nvmtl_tiny_stage_slot *)nvmtl_vk_tiny_stage_acquire(bytes);
+    if (!slot) return -1;
+    uint8_t *dst = (uint8_t *)slot->buf.map;
+    if (row_bytes == tight) nvmtl_copy_from_surface(dst, src, bytes);
+    else for (uint32_t y = 0; y < rows; y++)
+        nvmtl_copy_from_surface(dst + (size_t)y * tight, (const uint8_t *)src + (size_t)y * row_bytes, tight);
+    nvmtl_asyncup *au = (nvmtl_asyncup *)calloc(1, sizeof *au);
+    if (!au) { nvmtl_vk_tiny_stage_release(slot); return -1; }
+    nvk_cmdbuf *c = &au->cb;
+    if (nvmtl_vk_cmd_begin(q, c)) { nvmtl_vk_tiny_stage_release(slot); free(au); return -1; }
+    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+    VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        nvmtl_surfin_ordered_on() ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+    VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)slot->buf.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
+    img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    au->rel = nvmtl_vk_tiny_stage_release; au->relctx = slot; au->img = img;
+    if (nvmtl_vk_submit_begin_at(c, &au->infl, "tiny surface upload")) {
+        nvmtl_vk_tiny_stage_release(slot); free(au); return -1;
+    }
     nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
     pthread_mutex_lock(&g_aulist_mutex); au->next = g_aulist; g_aulist = au; au->listed = 1; pthread_mutex_unlock(&g_aulist_mutex);
     return 0;

@@ -1648,6 +1648,8 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
     void *const base = IOSurfaceGetBaseAddress(s);
     size_t bytes = IOSurfaceGetAllocSize(s);
     if (!align || !base || !bytes || ((uintptr_t)base & (align - 1))) return NULL;
+    const size_t min_sv = nvmtl_sv_min_bytes();
+    if (min_sv && bytes <= min_sv) return NULL;   /* tiny surfaces use pooled tiny staging, avoiding userptr VM_BIND/TLB */
     bytes = (bytes + align - 1) & ~(align - 1);
     const uint32_t id = (uint32_t)IOSurfaceGetID(s);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1982,6 +1984,7 @@ static void nvmtl_scanout_p4_refused(uint32_t sid, int st) {
         rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off);
     }
     if (rc && base && row) (void)nvmtl_vk_surface_cpu_wait(isid, 0, 100);
+    if (rc && base && row && nvmtl_sv_min_bytes()) rc = nvmtl_vk_image_write_tiny_async(r->_q, &r->_i, base, row);
     if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
@@ -2040,6 +2043,34 @@ static unsigned long long g_surfout_folded;
     const unsigned long long n = ++g_surfout_folded;
     if (n <= 3 || n % 5000 == 0) nvlog("surface-out (folded) #%llu: %ux%u surface %u - copied by its writer's own commands", n, r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf));
     nvmtl_hitch_add(NVH_SURFFOLD, t, 0);
+}
+- (BOOL)nvmtlSurfaceOutTinyFolded:(void *)stageSlot {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r->_surf || !stageSlot) return NO;
+    const uint8_t *src = (const uint8_t *)nvmtl_vk_tiny_stage_map(stageSlot);
+    if (!src) return NO;
+    @synchronized (nvmtl_surface_sync(r)) {
+        if (![r nvmtlSurfaceCopyable]) return NO;
+        const uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
+        uint32_t seed = 0;
+        if (IOSurfaceLock(r->_surf, lockopt, NULL) != kIOReturnSuccess) { nvlog("surface-out (tiny folded): IOSurfaceLock FAILED"); return NO; }
+        void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+        const size_t bpp = r->_i.bpp ? r->_i.bpp : 4;
+        const uint32_t cols = (r->_i.bw > 1) ? (r->_i.w + r->_i.bw - 1) / r->_i.bw : r->_i.w;
+        const uint32_t rows = (r->_i.bh > 1) ? (r->_i.h + r->_i.bh - 1) / r->_i.bh : r->_i.h;
+        const size_t tight = (size_t)cols * bpp;
+        BOOL ok = (base && row >= tight);
+        if (ok) {
+            if (row == tight) memcpy(base, src, tight * (size_t)rows);
+            else for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)base + (size_t)y * row, src + (size_t)y * tight, tight);
+        }
+        IOSurfaceUnlock(r->_surf, lockopt, &seed);
+        if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
+        if (!ok) return NO;
+        r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane);
+    }
+    return YES;
 }
 // A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
 // completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its

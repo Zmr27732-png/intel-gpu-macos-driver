@@ -54,7 +54,7 @@
 #endif
 
 #ifndef NVMTL_PRIVPARK_SLOTS
-#define NVMTL_PRIVPARK_SLOTS 96u
+#define NVMTL_PRIVPARK_SLOTS 128u
 #endif
 #ifndef NVMTL_PRIVPARK_BYTES
 #define NVMTL_PRIVPARK_BYTES ((size_t)512u << 20)
@@ -255,6 +255,9 @@ typedef struct {
     uint32_t vkf, bpp;
     uint8_t a8;
     uint8_t stex;
+    uint8_t depth;
+    uint8_t samples;
+    uint8_t aspect;
 } nvmtl_privpark_key;
 
 typedef struct {
@@ -292,7 +295,8 @@ static inline void nvmtl_privpark_init(nvmtl_privpark_table *t)
 static inline int nvmtl_privpark_key_eq(const nvmtl_privpark_key *a, const nvmtl_privpark_key *b)
 {
     return a->w == b->w && a->h == b->h && a->vkf == b->vkf && a->bpp == b->bpp &&
-           a->a8 == b->a8 && a->stex == b->stex;
+           a->a8 == b->a8 && a->stex == b->stex &&
+           a->depth == b->depth && a->samples == b->samples && a->aspect == b->aspect;
 }
 
 static inline void nvmtl_privpark_remove_at(nvmtl_privpark_table *t, uint32_t idx,
