@@ -179,6 +179,7 @@ static void migQueueInit();
 //   2 = live runtime opt-in for WindowServer and apps when NVMTL_IGPU_CCS is unset
 int gSysFlatCcs = 1;
 int gSysFlatCcsAsync = 1;   // debug.intelxe.sys_flat_ccs_async: 1 = async multi-slot (default), 0 = sync single-slot
+int gWsHighPrio = 1;        // debug.intelxe.ws_high_prio: 1 = promote WindowServer exec queues to GuC HIGH priority + low-latency
 static bool gSysCcsOk;
 static volatile SInt32 gCcsActiveN;
 static struct {
@@ -11744,12 +11745,21 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			QueueProps props;
 			props.lowLatency = e->flags & DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT;
 			if ((err = queueProps(e->extensions, eci.engine_class, &props))) return err;
+			const bool wsPromo = gWsHighPrio && !strncmp(c->name, "WindowServer", sizeof(c->name));
+			if (wsPromo) {
+				if (props.prio < 2) props.prio = 2;   // GUC_CLIENT_PRIORITY_HIGH (1): preempts normal apps (KMD_NORMAL 2)
+				props.lowLatency = true;
+			}
 			auto *vm = static_cast<XeVm *>(c->vms.get(e->vm_id));
 			if (!vm) return ENOENT;
 			XeQueue *q;
 			if ((err = queueCreate(vm, eci.engine_class, eci.engine_instance, &q, &props, mask))) return err;
 			q->pid = c->pid;
 			strlcpy(q->name, c->name, sizeof(q->name));
+			if (wsPromo) {
+				LOG("WindowServer queue guc_id %u (pid %d, class %u): promoted to GuC HIGH priority + low-latency", q->gucId,
+					q->pid, q->cls);
+			}
 			if (media) {
 				const bool multi = q->logicalMask & (q->logicalMask - 1);
 				OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(multi ? &gStats.vqMulti : &gStats.vqSingle));

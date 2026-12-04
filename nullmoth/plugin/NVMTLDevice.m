@@ -1617,6 +1617,28 @@ static size_t nvmtl_sv_min_bytes(void)
     }
     return (size_t)cached;
 }
+static uint64_t nvmtl_privpark_idle_ns(void)
+{
+    static uint64_t idle_ns = 0;
+    if (!idle_ns) {
+        (void)nvmtl_vk_init();
+        const char *e = getenv("NVMTL_PRIVPARK_IDLE_S");
+        if (e && e[0]) {
+            char *end = NULL;
+            unsigned long long s = strtoull(e, &end, 0);
+            idle_ns = (end != e && s >= 1 && s <= 300) ? s * 1000000000ull : NVMTL_PRIVPARK_IDLE_NS;
+        } else {
+            /* Keep WindowServer's Liquid Glass / Dock menu intermediates warm for 45s on Intel unified memory
+               (still bounded by 128 slots / 512 MiB LRU). Normal apps and discrete GPUs stay at 4s. */
+            const char *me = getprogname();
+            const int ws_igpu = (me && !strcmp(me, "WindowServer") && nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_is_integrated());
+            idle_ns = ws_igpu ? 45000000000ull : NVMTL_PRIVPARK_IDLE_NS;
+        }
+        nvlog("privpark: idle TTL = %llu s (NVMTL_PRIVPARK_IDLE_S=%s)",
+              (unsigned long long)(idle_ns / 1000000000ull), e ? e : "default");
+    }
+    return idle_ns;
+}
 static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex,
                                   uint8_t depth, uint8_t samples, uint8_t aspect, nvk_image *out_img)
 {
@@ -1624,12 +1646,13 @@ static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t
     nvmtl_privpark_key key = { w, h, vkf, depth ? 0u : (bpp ? bpp : 4u),
                                (uint8_t)(a8 != 0), (uint8_t)(stex != 0),
                                depth, samples ? samples : 1u, aspect };
+    const uint64_t idle_ns = nvmtl_privpark_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     nvmtl_privpark_ent out, dead[NVMTL_PRIVPARK_SLOTS];
     uint32_t nd = 0;
     uint64_t hits = 0, misses = 0, parked = 0, evicted = 0; uint32_t live = 0; size_t bytes = 0;
     os_unfair_lock_lock(&g_privpark_lock);
-    if (!g_privpark_inited) { nvmtl_privpark_init(&g_privpark); g_privpark_inited = 1; }
+    if (!g_privpark_inited) { nvmtl_privpark_init(&g_privpark); g_privpark.idle_ns = idle_ns; g_privpark_inited = 1; }
     const int hit = nvmtl_privpark_take_locked(&g_privpark, &key, now, &out, dead, &nd, NVMTL_PRIVPARK_SLOTS);
     hits = g_privpark.hits; misses = g_privpark.misses; parked = g_privpark.parked; evicted = g_privpark.evicted;
     live = g_privpark.count; bytes = g_privpark.bytes;
@@ -1663,11 +1686,12 @@ static int nvmtl_privpark_put_tex(NVMTLTexture *t)
     in.key.aspect = is_depth ? t->_privAspect : 0u;
     in.bytes = bytes;
     in.img = t->_i;
+    const uint64_t idle_ns = nvmtl_privpark_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     nvmtl_privpark_ent dead[NVMTL_PRIVPARK_SLOTS];
     uint32_t nd = 0;
     os_unfair_lock_lock(&g_privpark_lock);
-    if (!g_privpark_inited) { nvmtl_privpark_init(&g_privpark); g_privpark_inited = 1; }
+    if (!g_privpark_inited) { nvmtl_privpark_init(&g_privpark); g_privpark.idle_ns = idle_ns; g_privpark_inited = 1; }
     const int ok = nvmtl_privpark_put_locked(&g_privpark, &in, now, dead, &nd, NVMTL_PRIVPARK_SLOTS);
     atomic_store_explicit(&g_privpark_live, g_privpark.count, memory_order_relaxed);
     os_unfair_lock_unlock(&g_privpark_lock);
