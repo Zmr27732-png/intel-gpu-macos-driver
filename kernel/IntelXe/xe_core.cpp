@@ -1906,6 +1906,14 @@ void IntelXe::pcStart() {
 
 static XeStolenMgr gStolen;
 
+bool xeStolenAlloc(uint64_t len, uint64_t align, uint64_t *offOut, uint64_t *gpuAddrOut, uint64_t *ioAddrOut) {
+	if (!gResLock) return false;
+	IOLockLock(gResLock);
+	const bool ok = gStolen.alloc(len, align, offOut, gpuAddrOut, ioAddrOut);
+	IOLockUnlock(gResLock);
+	return ok;
+}
+
 // ─── bring-up: engine state, GuC with the copy class, CT, VRAM/stolen and the shared pages (gDevLock) ──────────
 int IntelXe::bringUp() {
 	if (up) return 0;

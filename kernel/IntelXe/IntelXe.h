@@ -109,7 +109,7 @@ private:
 	uint32_t mVdbox {0}, mVebox {0};   // enabled physical instances (GT_VEBOX_VDBOX_DISABLE on the media GT)
 	bool mCtOn {false};
 public:
-	void mediaDown() { mCtOn = mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
+	void mediaDown() { mCtOn = mHucOn = mSlpcOn = mGscCtxReg = false; }   // after suspend: reloaded by mediaUp on next use
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
@@ -120,7 +120,11 @@ public:
 	void powerLimitsRead(XePowerLimits *out);   // the power limits for debug.intelxe.sensors (cached 1 s), read only
 private:
 	IOBufferMemoryDescriptor *mHucMem {nullptr}, *mSlpcMem {nullptr};
+	IOBufferMemoryDescriptor *mGscLrcMem {nullptr}, *mGscBbMem {nullptr}, *mGscPktMem {nullptr};
+	uint64_t mGscStolenOff {0}, mGscStolenGpu {0}, mGscStolenIo {0};
+	uint32_t mGscRingTail {0}, mGscSeq {0};
 	bool mHucOn {false}, mSlpcOn {false};
+	bool mHasGsccs {false}, mGscOn {false}, mGscCtxReg {false}, mHucGscOn {false};
 	uint32_t rd(uint32_t off) {
 		if (gXePlat && gXePlat->wa15015404425)
 			for (int i = 0; i < 4; i++) *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + 0x130030) = 0;
@@ -168,12 +172,17 @@ private:
 	int idledlyStep();         // step 22: adjust_idledly once more on every engine that is up (test lever)
 	void ctDrain(uint32_t gt = 0);
 	bool mediaEngineWake(bool on);
+	bool gscWake(bool on);
 	int mediaGucLoad();
 	int mediaFirstBatch();
 	void gucPollGt(uint32_t gt);
 	void mediaIrqEnable();
 	int hucUpload();
 	void hucAuth();
+	int gscSubmitBb(const uint32_t *cmds, uint32_t nCmds, uint32_t timeoutMs);
+	int gscLoad();
+	bool hucAuthViaGsc();
+	void mediaSlpcUnlockMax();
 	void mediaPcStart();
 	void mediaFreqReport();
 	int firstBatch();
@@ -330,14 +339,20 @@ static constexpr uint32_t lrcPoolG = 0x2000000, seqnoG = 0x1f00000;
 // misc (VCS0/VCS2/VECS0/VECS1 HWSPs, test target, zeroed golden contexts for the video and video-enhance classes,
 // xe_gt_lrc_size 8 KB each on Xe2), test LRCs (VCS0, VCS2).
 static constexpr uint32_t mAdsG = 0xb000000, mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
-static constexpr uint32_t mTargetOff = 0x4000, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mMiscSize = 0xa000;
+static constexpr uint32_t mTargetOff = 0x4000, mGscHwspOff = 0x5000, mGscSeqOff = 0x5f00, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mGoldenGscOff = 0xa000, mMiscSize = 0xc000;
 static constexpr uint32_t MED_GUC_HOST_INTERRUPT = 0x190304, MED_VF_SW_FLAG0 = 0x190310;   // absolute (>= 0x40000)
-// Media SLPC shared data (8 KB) and the HuC image (whole xe/bmg_huc.bin, GSC CPD layout, ~572 KB).
+// Media SLPC shared data (8 KB) and the HuC image (whole xe/{bmg,lnl}_huc.bin, GSC CPD layout, ~572-628 KB).
 static constexpr uint32_t mSlpcG = 0xc300000, mHucG = 0xc400000;
 // engact: the GuC engine activity buffers (12 KB each: metadata page, activity data), primary after its SLPC page
 // (0x1580000, 8 KB), media after the HuC image
 static constexpr uint32_t eaG = 0x1590000, mEaG = 0xc500000;
+// LNL GSC (xe_gsc.c): GSCCS0 LRC (24 KB), HECI packet I/O (8 KB), batch buffer (4 KB), 4 MB stolen private BO.
+static constexpr uint32_t mGscLrcG = 0xc600000, mGscPktG = 0xc700000, mGscBbG = 0xc710000, mGscPrivG = 0xc800000;
+static constexpr uint32_t GSCCS_RING_BASE = 0x11a000;
+static constexpr uint32_t HECI1_FWSTS1 = 0x116c40, HECI1_FWSTS2 = 0x116c48, HECI1_FWSTS3 = 0x116c60,
+	HECI1_FWSTS4 = 0x116c64, HECI1_FWSTS5 = 0x116c68, HECI1_FWSTS6 = 0x116c6c;
 static constexpr uint32_t HUC_KERNEL_LOAD_INFO = 0xc1dc;   // HUC_LOAD_SUCCESSFUL bit 0 (media GT: +0x380000)
+bool xeStolenAlloc(uint64_t len, uint64_t align, uint64_t *offOut, uint64_t *gpuAddrOut, uint64_t *ioAddrOut);
 extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;

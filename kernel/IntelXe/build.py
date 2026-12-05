@@ -95,6 +95,17 @@ def main():
   inc+='static const XpFw kXpFw[] = {'+''.join(f'{{"{s}", kXpFw_{s}, {len(fw)}}},' for s,fw in probe)+'{nullptr, nullptr, 0}};\n'
   inc+=f'static const uint32_t kXpFwCount = {len(probe)};\n'
   (objdir/'xe_probe_fw.inc').write_text(inc)
+  # Optional Lunar Lake media firmware (lnl_huc.bin, lnl_gsc_1.bin): built in when present in --firmware.
+  lnl_inc=''
+  for fname,sym in (('lnl_huc.bin','kLnlHucFw'),('lnl_gsc_1.bin','kLnlGscFw')):
+   f=a.firmware.resolve()/fname
+   if f.is_file():
+    fw=f.read_bytes();h=hashlib.sha256(fw).hexdigest()
+    print(f'LNL media firmware {fname}: {len(fw)} bytes, sha256 {h[:16]}...')
+    lnl_inc+=f'static const uint8_t {sym}[] __attribute__((aligned(16))) = {{\n'+'\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t {sym}Size = {len(fw)};\nstatic const char {sym}Name[] = "{fname}";\n'
+   else:
+    lnl_inc+=f'static const uint8_t *const {sym} = nullptr;\nstatic const uint32_t {sym}Size = 0;\nstatic const char {sym}Name[] = "";\n'
+  (objdir/'lnl_media_fw.inc').write_text(lnl_inc)
  base.append('-I'+str(objdir))
  def kext(name,ident,srcs,libs,personality,extra={},ioclass=None,opt=[],more={}):
   # kmod_info: what Xcode generates for a kext (KMOD_EXPLICIT_DECL plus the C++ runtime hooks libkmod.a calls).
