@@ -133,6 +133,10 @@ static bool stepAllowed(int step) {
 		case 1: case 2: case 3: case 5: case 7: case 10: case 12: case 13: case 16: case 17: case 18: case 19: case 20:
 		case 21: case 22:
 			return true;
+		case 14:   // on-demand media GT bring-up when it is currently down (never reloads under live video clients)
+			return gDev && !gDev->mediaOn();
+		case 15:   // VCS0 smoke test on reserved context id 0 (user queues start at kGucIdFirst = 16)
+			return gDev && gDev->mediaOn();
 		default:
 			return false;
 	}
@@ -1045,14 +1049,20 @@ bool IntelXe::start(IOService *provider) {
 		setProperty("IntelXePlatform", line);
 	}
 	// xe->info.has_usm (the graphics IP's) and a standalone media GT (max_gt_per_tile 2): off where the platform has none.
-	// On integrated GPUs (M2): UM queues use a contiguous system-memory block; LRCs stay in system memory; media GT
-	// waits for GSC/HuC support (M5).
+	// On integrated GPUs: UM queues use a contiguous system-memory block; LRCs stay in system memory; LNL enables media GT
+	// 20.00 (VCS0 H.264/AV1/VP9 without HuC/GSC; -intelxe_novideo disables it), other untested iGPUs stay off unless
+	// opted in with intelxe_video=1.
 	if (!plat->hasUsm) gUsm = 0;
 	if (!plat->isDgfx) {
 		gLrcVram = 0;
-		gVideoWanted = 0;
+		if (plat->platform != XE_LUNARLAKE) gVideoWanted = 0;
 	}
 	if (plat->maxGtPerTile < 2) gVideoWanted = 0;
+	{
+		int vid = 0;
+		if (plat->maxGtPerTile >= 2 && intelxeBootArg("IntelXe", "intelxe_video", &vid, sizeof(vid)))
+			gVideoWanted = vid ? 1 : 0;
+	}
 	pci->retain();
 	gDev = this;
 	sysctl_register_oid(&sysctl__debug_intelxe);
@@ -2609,10 +2619,12 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 		size = rs & 0xfffff000;
 		say("WOPCM already locked: base 0x%x size 0x%x\n", base, size);
 	} else {
-		// Media: the HuC sits at the WOPCM bottom, GuC from ALIGN(HuC + WOPCM_RESERVED_SIZE 16K, 16K), and
-		// HUC_LOADING_AGENT_GUC (bit 1) in DMA_GUC_WOPCM_OFFSET (__wopcm_init_regs).
-		const uint32_t hucAgent = gt ? 1u << 1 : 0;
-		base = gt ? (kHucFwSize + (16u << 10) + 0x3fff) & ~0x3fffu : 16u << 10;
+		// Media: when a HuC image is present, HuC sits at the WOPCM bottom, GuC from ALIGN(HuC + WOPCM_RESERVED_SIZE
+		// 16K, 16K), and HUC_LOADING_AGENT_GUC (bit 1) in DMA_GUC_WOPCM_OFFSET (__wopcm_init_regs). Without HuC
+		// (e.g. LNL before GSC/HuC bring-up), GuC starts at 16K with hucAgent = 0.
+		const bool mediaHuc = gt && gHasHucFw;
+		const uint32_t hucAgent = mediaHuc ? 1u << 1 : 0;
+		base = mediaHuc ? (kHucFwSize + (16u << 10) + 0x3fff) & ~0x3fffu : 16u << 10;
 		size = (wopcmSize - ctxRsvd - base) & 0xfffff000;
 		wr(gt + GUC_WOPCM_SIZE, size);
 		wr(gt + DMA_GUC_WOPCM_OFFSET, base | hucAgent);
@@ -2683,13 +2695,15 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	ads->ads.gt_system_info = aG + offsetof(guc_ads_blob, system_info);
 	ads->ads.private_data = aG + (uint32_t)privOff;
 	if (full) {   // guc_waklv_init: graphics 20.01 (18024947630, 16022287689, 14022293748/22019794406, 16026508708);
-		// on LNL 14025515070 (0x900e) applies to both GTs; media 13.01: 16026508708, 14025515070 (fw >= 70.53)
+		// on LNL 18024947630 (0x9005) and 14025515070 (0x900e) apply to both GTs; media 13.01: 16026508708, 14025515070 (fw >= 70.53)
 		static const uint32_t klvsBmg[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16};
 		static const uint32_t klvsLnl[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16, 0x900eu << 16};
-		static const uint32_t mklvs[] = {0x900bu << 16, 0x900eu << 16};
-		const uint32_t *kptr = gt ? mklvs : (gXePlat->platform == XE_LUNARLAKE ? klvsLnl : klvsBmg);
-		const uint32_t ksz = gt ? (uint32_t)sizeof(mklvs)
-		                        : (gXePlat->platform == XE_LUNARLAKE ? (uint32_t)sizeof(klvsLnl) : (uint32_t)sizeof(klvsBmg));
+		static const uint32_t mklvsBmg[] = {0x900bu << 16, 0x900eu << 16};
+		static const uint32_t mklvsLnl[] = {0x9005u << 16, 0x900bu << 16, 0x900eu << 16};
+		const bool lnl = gXePlat->platform == XE_LUNARLAKE;
+		const uint32_t *kptr = gt ? (lnl ? mklvsLnl : mklvsBmg) : (lnl ? klvsLnl : klvsBmg);
+		const uint32_t ksz = gt ? (lnl ? (uint32_t)sizeof(mklvsLnl) : (uint32_t)sizeof(mklvsBmg))
+		                        : (lnl ? (uint32_t)sizeof(klvsLnl) : (uint32_t)sizeof(klvsBmg));
 		const uint32_t off = (sizeof(guc_ads_blob) + 63) & ~63u;
 		memcpy(static_cast<uint8_t *>(adsM->getBytesNoCopy()) + off, kptr, ksz);
 		ads->ads.wa_klv_addr_lo = aG + off;
@@ -3620,6 +3634,7 @@ int IntelXe::mediaGucLoad() {
 	mCtOn = false;
 	if (!forcewake(true, M)) return ETIMEDOUT;
 	uint32_t g = rd(M + GMD_ID), fuse = rd(M + GT_VEBOX_VDBOX_DISABLE);   // Xe_HP+: enable bits, VDBOX 7:0, VEBOX 19:16
+	mediaRev = (uint8_t)(g & 0x3f);
 	mVdbox = fuse & 0xff & xePlatformEngines(gXePlat, XE_HW_ENGINE_VCS0, 8);     // read_media_fuses: of the engine mask
 	mVebox = (fuse >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_VECS0, 4);
 	say("media GT %u.%02u rev %u: VDBOX 0x%02x VEBOX 0x%x, GuC status 0x%08x, POWERGATE_ENABLE 0x%08x\n", g >> 22,
@@ -3650,7 +3665,10 @@ int IntelXe::mediaGucLoad() {
 		wr(b + 0x50, 1u << 28 | 1u << 12);                   // RING_PSMI_CTL: Wa_16023105232 RC_SEMA_IDLE_MSG_DISABLE
 		if (vcs) {
 			wr(b + 0x3f1c, rd(b + 0x3f1c) | 1u << 3);        // VDBOX_CGCTL3F1C MFXPIPE_CLKGATE_DIS (Wa_16021867713)
-			wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);        // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301)
+			if (gXePlat && gXePlat->mediaVerx100 >= 2000)
+				wr(b + 0x3f10, rd(b + 0x3f10) | 1u << 22);   // VDBOX_CGCTL3F10 IECPUNIT_CLKGATE_DIS (Wa_14017421178, media 20.00)
+			else
+				wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);    // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301, media 13.01)
 		}
 		engineExtras(b, vcs ? 2 : 3);                        // rb7p: NONPRIV slots (OAM, DENY)
 		wr(b + 0x80, mMiscG + hwsp);                         // RING_HWS_PGA
@@ -3700,7 +3718,7 @@ int IntelXe::mediaGucLoad() {
 			ctSend(rc, 2, M);
 		}
 		engActEnable(M);   // xe_uc_load_hw: engine activity statistics after pc_start and rc_enable, before the HuC
-		hucAuth();
+		if (gHasHucFw) hucAuth();
 		IOSleep(10);
 		ctDrain(M);
 	}
@@ -3811,6 +3829,9 @@ void IntelXe::mediaPcStart() {
 	constexpr uint32_t M = MEDIA_GT_GSI_OFFSET;
 	auto mhz = [](uint32_t raw) { return (raw * 50 + 1) / 3; };
 	const uint32_t cap = rd(0x138020), rp0 = mhz(cap & 0x1ff), rpn = mhz(cap >> 16 & 0x1ff);
+	// Wa_22019338487 (xe_guc_pc.c): on LNL without GSC firmware, cap the media GT at LNL_MERT_FREQ_CAP (800 MHz).
+	const bool cap800 = gXePlat && gXePlat->platform == XE_LUNARLAKE && rp0 > 800;
+	const uint32_t maxMhz = cap800 ? 800u : rp0;
 	mSlpcOn = false;
 	uint32_t state = 0;
 	if (gMediaSlpc) {
@@ -3828,7 +3849,7 @@ void IntelXe::mediaPcStart() {
 				if (!mSlpcOn) IODelay(1000);
 			}
 			if (mSlpcOn) {
-				const uint32_t params[][2] = {{7, rp0}, {6, rp0 < 1200 ? rp0 : 1200}, {26, 1}};   // MAX, MIN, STRATEGIES
+				const uint32_t params[][2] = {{7, maxMhz}, {6, maxMhz < 1200 ? maxMhz : 1200}, {26, 1}};   // MAX, MIN, STRATEGIES
 				const bool setMin = gXePlat && xePlatformSlpcMinMedia(gXePlat);
 				for (auto &p : params) {
 					if (p[0] == 6 && !setMin) continue;
@@ -3839,14 +3860,15 @@ void IntelXe::mediaPcStart() {
 		}
 	}
 	if (!mSlpcOn) {
+		const uint32_t rawMax = cap800 ? (maxMhz * 3u) / 50u : (cap & 0x1ff);
 		wr(M + 0xa024, 2u << 9);                 // RP_CONTROL: RPSWCTL_ENABLE
-		wr(M + 0xa008, (cap & 0x1ff) << 23);     // RPNSWREQ
+		wr(M + 0xa008, (rawMax & 0x1ff) << 23);  // RPNSWREQ
 		IODelay(300);
 		wr(M + 0xa024, 0);
 	}
-	say("media SLPC %s (state %u); RP0 %u MHz, RPn %u MHz%s\n", mSlpcOn ? "running" : gMediaSlpc ? "did NOT start" : "off",
-		state, rp0, rpn, !mSlpcOn ? ", RP0 requested directly" : gXePlat && xePlatformSlpcMinMedia(gXePlat) ?
-		", min 1200 MHz (Wa_14022085890)" : ", min left to the GuC");
+	say("media SLPC %s (state %u); RP0 %u MHz, RPn %u MHz, max %u MHz%s\n", mSlpcOn ? "running" : gMediaSlpc ? "did NOT start" : "off",
+		state, rp0, rpn, maxMhz, !mSlpcOn ? ", max requested directly" : gXePlat && xePlatformSlpcMinMedia(gXePlat) ?
+		", min 1200 MHz (Wa_14022085890)" : cap800 ? ", min left to the GuC (Wa_22019338487 800 MHz cap)" : ", min left to the GuC");
 }
 
 // Media GT frequency (xe_guc_pc.c): caps in MTL_MEDIAP_STATE_CAP, MTL_MPA/MPE_FREQUENCY; actual (CAGF) in

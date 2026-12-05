@@ -257,6 +257,7 @@ public:
 	bool mediaOn() { return mCtOn; }
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
+	uint8_t mediaRev {0};  // media GT GMD_ID stepping (bits 5:0), reported by DRM_XE_DEVICE_QUERY_GT_LIST
 	bool mediaUp();
 	bool mediaWake(bool on);
 	// Interrupts (MSI, xe_irq.c dg1_irq_handler): engine user interrupts wake the waiters, GuC-to-host interrupts of

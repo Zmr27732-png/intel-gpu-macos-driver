@@ -7440,7 +7440,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 				r.g[1].gt_id = 1;
 				r.g[1].ip_ver_major = gXePlat->mediaVerx100 / 100;
 				r.g[1].ip_ver_minor = gXePlat->mediaVerx100 % 100;
-				r.g[1].ip_ver_rev = 1;
+				r.g[1].ip_ver_rev = gDev->mediaRev ? gDev->mediaRev : 1;
 				r.h.num_gt = 2;
 			}
 			return answer(q, &r, (uint32_t)(sizeof(r.h) + r.h.num_gt * sizeof(drm_xe_gt)));
