@@ -82,7 +82,7 @@ jobs:
             c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/sensors_test tests/sensors_test.cpp && /tmp/sensors_test
             c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/platform_test tests/platform_test.cpp xe_platform.cpp && /tmp/platform_test
             c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/uapi_test tests/uapi_test.cpp xe_uapi_args.cpp && /tmp/uapi_test
-            c++ -std=c++17 -Wall -Wextra -o /tmp/probe_css_test tests/probe_css_test.cpp && /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
+            c++ -std=c++17 -Wall -Wextra -I. -o /tmp/probe_css_test tests/probe_css_test.cpp && /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
           )
           c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/backlight_test.cpp -o /tmp/backlight_test && /tmp/backlight_test
           cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/svpark_test.c -o /tmp/svpark_test && /tmp/svpark_test
