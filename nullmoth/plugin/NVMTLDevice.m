@@ -1379,7 +1379,7 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
 }
 static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex,
-                                  uint8_t depth, uint8_t samples, uint8_t aspect, nvk_image *out_img);
+                                  uint8_t depth, uint8_t samples, uint8_t aspect, uint8_t mips, nvk_image *out_img);
 static int nvmtl_privpark_take(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex, nvk_image *out_img);
 static size_t nvmtl_sv_min_bytes(void);
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
@@ -1412,7 +1412,7 @@ static size_t nvmtl_sv_min_bytes(void);
                                    && d.width > 0 && d.height > 0 && d.width <= UINT32_MAX && d.height <= UINT32_MAX
                                    && dms <= UINT8_MAX && dasp <= UINT8_MAX);
         if (canDepthPark && nvmtl_privpark_take_ex((uint32_t)d.width, (uint32_t)d.height, dvk, 0, 0, 0,
-                                                   1u, (uint8_t)dms, (uint8_t)dasp, &t->_i)) {
+                                                   1u, (uint8_t)dms, (uint8_t)dasp, 1u, &t->_i)) {
             t->_privParkable = 2; t->_privSamples = (uint8_t)dms; t->_privAspect = (uint8_t)dasp;
         } else {
             if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
@@ -1426,7 +1426,8 @@ static size_t nvmtl_sv_min_bytes(void);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    const BOOL canPrivPark = (d.textureType == MTLTextureType2D && d.mipmapLevelCount <= 1 && d.arrayLength <= 1 && d.depth <= 1
+    const uint32_t pmips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
+    const BOOL canPrivPark = (d.textureType == MTLTextureType2D && pmips >= 1 && pmips <= 16 && d.arrayLength <= 1 && d.depth <= 1
                               && d.sampleCount <= 1 && d.storageMode == MTLStorageModePrivate
                               && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0
                               && d.width > 0 && d.height > 0 && d.width <= UINT32_MAX && d.height <= UINT32_MAX);
@@ -1438,17 +1439,18 @@ static size_t nvmtl_sv_min_bytes(void);
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (canMsPark && nvmtl_privpark_take_ex((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, 0, 0,
-                                                0u, (uint8_t)d.sampleCount, 0u, &t->_i)) {
+                                                0u, (uint8_t)d.sampleCount, 0u, 1u, &t->_i)) {
             t->_privParkable = 1; t->_privA8 = 0; t->_privStex = 0; t->_privSamples = (uint8_t)d.sampleCount; t->_privAspect = 0;
         } else {
             if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
             if (canMsPark) { t->_privParkable = 1; t->_privA8 = 0; t->_privStex = 0; t->_privSamples = (uint8_t)d.sampleCount; t->_privAspect = 0; }
         }
-    } else if (canPrivPark && nvmtl_privpark_take((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, wantStex, &t->_i)) {
-        t->_privParkable = 1; t->_privA8 = (uint8_t)(a8 != 0); t->_privStex = (uint8_t)(wantStex != 0); t->_privSamples = 1; t->_privAspect = 0;
+    } else if (canPrivPark && nvmtl_privpark_take_ex((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, wantStex,
+                                                     0u, 1u, 0u, (uint8_t)pmips, &t->_i)) {
+        t->_privParkable = 1; t->_privA8 = (uint8_t)a8; t->_privStex = (uint8_t)(wantStex != 0); t->_privSamples = 1; t->_privAspect = 0;
     } else {
         if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
-        if (canPrivPark) { t->_privParkable = 1; t->_privA8 = (uint8_t)(a8 != 0); t->_privStex = (uint8_t)(wantStex != 0); t->_privSamples = 1; t->_privAspect = 0; }
+        if (canPrivPark) { t->_privParkable = 1; t->_privA8 = (uint8_t)a8; t->_privStex = (uint8_t)(wantStex != 0); t->_privSamples = 1; t->_privAspect = 0; }
     }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
@@ -1709,12 +1711,12 @@ static int nvmtl_sv_tile4_on(void)
     return cached;
 }
 static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex,
-                                  uint8_t depth, uint8_t samples, uint8_t aspect, nvk_image *out_img)
+                                  uint8_t depth, uint8_t samples, uint8_t aspect, uint8_t mips, nvk_image *out_img)
 {
     if (!nvmtl_privpark_on() || !w || !h) return 0;
     nvmtl_privpark_key key = { w, h, vkf, depth ? 0u : (bpp ? bpp : 4u),
-                               (uint8_t)(a8 != 0), (uint8_t)(stex != 0),
-                               depth, samples ? samples : 1u, aspect };
+                               (uint8_t)a8, (uint8_t)(stex != 0),
+                               depth, samples ? samples : 1u, aspect, mips ? mips : 1u };
     const uint64_t idle_ns = nvmtl_privpark_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t sub_wm = nvmtl_vk_sub_wm();
@@ -1732,11 +1734,15 @@ static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t
     nvmtl_privpark_log_periodic(hits, misses, parked, evicted, live, bytes);
     if (!hit) return 0;
     *out_img = out.img;
+    /* Recycled texture contents are undefined by Metal contract; reset layout to VK_IMAGE_LAYOUT_UNDEFINED so
+       first transition cleanly covers all mip levels regardless of prior per-mip usage. */
+    out_img->layout = 0;
+    out_img->up_token = 0;
     return 1;
 }
 static int nvmtl_privpark_take(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex, nvk_image *out_img)
 {
-    return nvmtl_privpark_take_ex(w, h, vkf, bpp, a8, stex, 0u, 1u, 0u, out_img);
+    return nvmtl_privpark_take_ex(w, h, vkf, bpp, a8, stex, 0u, 1u, 0u, 1u, out_img);
 }
 static int nvmtl_privpark_put_tex(NVMTLTexture *t)
 {
@@ -1754,6 +1760,7 @@ static int nvmtl_privpark_put_tex(NVMTLTexture *t)
     in.key.depth = is_depth;
     in.key.samples = t->_privSamples ? t->_privSamples : 1u;
     in.key.aspect = is_depth ? t->_privAspect : 0u;
+    in.key.mips = (uint8_t)(t->_i.mips ? t->_i.mips : 1u);
     in.bytes = bytes;
     in.seq = nvmtl_vk_sub_seq();
     in.img = t->_i;
@@ -1946,7 +1953,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // format can be, whatever the first wrapper asked for.
     if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
     if (nvmtl_privpark_take(w, h, vkf, bpp, a8, stex, &t->_i)) {
-        t->_privParkable = 1; t->_privA8 = (uint8_t)(a8 != 0); t->_privStex = (uint8_t)(stex != 0); t->_privSamples = 1; t->_privAspect = 0;
+        t->_privParkable = 1; t->_privA8 = (uint8_t)a8; t->_privStex = (uint8_t)(stex != 0); t->_privSamples = 1; t->_privAspect = 0;
         return 0;
     }
     if (surf && !tiny_skip) {
@@ -1957,7 +1964,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
               : (prow % (nvmtl_vk_vendor() == 0x8086 ? (bpp ? bpp : 4) : 32)) ? "the row is not a multiple of the pitch unit" : "the family VRAM could not be used", prow, pplanes);
     }
     if (nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i) == 0) {
-        t->_privParkable = 1; t->_privA8 = (uint8_t)(a8 != 0); t->_privStex = (uint8_t)(stex != 0); t->_privSamples = 1; t->_privAspect = 0;
+        t->_privParkable = 1; t->_privA8 = (uint8_t)a8; t->_privStex = (uint8_t)(stex != 0); t->_privSamples = 1; t->_privAspect = 0;
         return 0;
     }
     return -1;

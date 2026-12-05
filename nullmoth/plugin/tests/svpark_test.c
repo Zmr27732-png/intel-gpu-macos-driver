@@ -162,7 +162,7 @@ int main(void) {
     nvmtl_privpark_table pt;
     nvmtl_privpark_ent pdead[NVMTL_PRIVPARK_SLOTS + 4], pout;
     nvmtl_privpark_init(&pt);
-    nvmtl_privpark_key pk1 = { 2880, 1800, 44, 4, 0, 1, 0, 1, 0 };
+    nvmtl_privpark_key pk1 = { 2880, 1800, 44, 4, 0, 1, 0, 1, 0, 1 };
     nvmtl_privpark_ent pe1 = { pk1, 20736000, 0, 10, 501 };
     nvmtl_privpark_ent pe2 = { pk1, 20736000, 0, 20, 502 };
     nd = 0;
@@ -185,11 +185,11 @@ int main(void) {
     CHECK(nvmtl_privpark_take_locked(&pt, &pk1, now + 1500, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 501, "priv LIFO hit 501");
     CHECK(pt.count == 0 && pt.bytes == 0, "priv empty");
 
-    /* 8. privpark depth & MSAA isolation */
-    nvmtl_privpark_key pkd1 = { 512, 512, 126, 0, 0, 0, 1, 1, 2 };
-    nvmtl_privpark_key pkd4 = { 512, 512, 126, 0, 0, 0, 1, 4, 2 };
-    nvmtl_privpark_key pkds = { 512, 512, 126, 0, 0, 0, 1, 1, 6 };
-    nvmtl_privpark_key pkc4 = { 512, 512, 44,  4, 0, 0, 0, 4, 0 };
+    /* 8. privpark depth, MSAA, mipmap, and a8 swizzle isolation */
+    nvmtl_privpark_key pkd1 = { 512, 512, 126, 0, 0, 0, 1, 1, 2, 1 };
+    nvmtl_privpark_key pkd4 = { 512, 512, 126, 0, 0, 0, 1, 4, 2, 1 };
+    nvmtl_privpark_key pkds = { 512, 512, 126, 0, 0, 0, 1, 1, 6, 1 };
+    nvmtl_privpark_key pkc4 = { 512, 512, 44,  4, 0, 0, 0, 4, 0, 1 };
     nvmtl_privpark_ent ed1 = { pkd1, 1048576, 0, 0, 701 };
     nvmtl_privpark_ent ed4 = { pkd4, 4194304, 0, 0, 702 };
     nvmtl_privpark_ent ec4 = { pkc4, 4194304, 0, 0, 703 };
@@ -207,9 +207,26 @@ int main(void) {
     CHECK(nvmtl_privpark_take_locked(&pt, &pkd1, now + 300, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 701, "depth 1x hit");
     CHECK(pt.count == 0 && pt.bytes == 0, "depth/msaa empty");
 
+    /* 9. privpark mipmapped variable-blur backdrop & a8 swizzle separation */
+    nvmtl_privpark_key pkmip1 = { 1440, 900, 37, 4, 0, 0, 0, 1, 0, 1 };
+    nvmtl_privpark_key pkmip6 = { 1440, 900, 37, 4, 0, 0, 0, 1, 0, 6 };
+    nvmtl_privpark_key pka8_2 = { 1440, 900, 37, 4, 2, 0, 0, 1, 0, 1 };
+    nvmtl_privpark_ent emip6 = { pkmip6, 6912000, 0, 30, 801 };
+    nvmtl_privpark_ent ea8_2 = { pka8_2, 5184000, 0, 30, 802 };
+    nd = 0;
+    CHECK(nvmtl_privpark_put_locked(&pt, &emip6, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "mip6 put");
+    CHECK(nvmtl_privpark_put_locked(&pt, &ea8_2, now + 100, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "a8=2 put");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pkmip1, now + 200, 30, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "mip1 misses mip6 and a8=2");
+    nvmtl_privpark_key pkmip5 = pkmip6; pkmip5.mips = 5;
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pkmip5, now + 200, 30, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "mip5 misses mip6");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pkmip6, now + 200, 29, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "mip6 in-flight rejected");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pkmip6, now + 200, 30, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 801, "mip6 ready hit");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pka8_2, now + 200, 30, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 802, "a8=2 ready hit");
+    CHECK(pt.count == 0 && pt.bytes == 0, "mip/a8 empty");
+
     /* privpark idle expiry + byte LRU */
     pt.max_bytes = 50000000;
-    nvmtl_privpark_key pk2 = { 1440, 900, 44, 4, 0, 1, 0, 1, 0 };
+    nvmtl_privpark_key pk2 = { 1440, 900, 44, 4, 0, 1, 0, 1, 0, 1 };
     nvmtl_privpark_ent pa = { pk1, 25000000, 0, 0, 601 };
     nvmtl_privpark_ent pb = { pk2, 25000000, 0, 0, 602 };
     nvmtl_privpark_ent pc = { pk2, 30000000, 0, 0, 603 };

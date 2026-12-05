@@ -259,6 +259,7 @@ typedef struct {
     uint8_t depth;
     uint8_t samples;
     uint8_t aspect;
+    uint8_t mips;
 } nvmtl_privpark_key;
 
 typedef struct {
@@ -298,7 +299,8 @@ static inline int nvmtl_privpark_key_eq(const nvmtl_privpark_key *a, const nvmtl
 {
     return a->w == b->w && a->h == b->h && a->vkf == b->vkf && a->bpp == b->bpp &&
            a->a8 == b->a8 && a->stex == b->stex &&
-           a->depth == b->depth && a->samples == b->samples && a->aspect == b->aspect;
+           a->depth == b->depth && a->samples == b->samples && a->aspect == b->aspect &&
+           a->mips == b->mips;
 }
 
 static inline void nvmtl_privpark_remove_at(nvmtl_privpark_table *t, uint32_t idx,
