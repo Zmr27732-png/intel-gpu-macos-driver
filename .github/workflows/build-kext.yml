@@ -23,6 +23,7 @@ on:
     paths:
       - 'kernel/**'
       - 'firmware/**'
+      - 'nullmoth/plugin/**'
       - '.github/workflows/build-kext.yml'
 
 jobs:
@@ -38,42 +39,82 @@ jobs:
           repository: acidanthera/MacKernelSDK
           path: external/MacKernelSDK
 
-      - name: Fetch GuC/HuC firmware (including LNL probe GuC)
-        run: sh firmware/fetch.sh --probe lnl
-
-      - name: Run kernel host tests
+      - name: Fetch pinned GuC/HuC/GSC firmware (linux-firmware 20261019)
         run: |
           set -euo pipefail
-          cd kernel/IntelXe
-          c++ -std=c++17 -Wall -Wextra -I. -o /tmp/platform_test tests/platform_test.cpp xe_platform.cpp
-          /tmp/platform_test
-          c++ -std=c++17 -Wall -Wextra -I. -o /tmp/uapi_test tests/uapi_test.cpp xe_uapi_args.cpp
-          /tmp/uapi_test
-          c++ -std=c++17 -Wall -Wextra -I. -o /tmp/probe_css_test tests/probe_css_test.cpp
-          /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
+          # Pin LINUX_FIRMWARE_REF to 20261019 (same tag as probe-guc.sha256): linux-firmware main
+          # moved past GuC 70.72.1, which otherwise fails bmg_guc_70.bin sha256 verification.
+          LINUX_FIRMWARE_REF=20261019 sh firmware/fetch.sh --probe lnl
 
-      - name: Build IntelXe.kext
+          fetch_lnl_media() {
+            local name="$1" want="$2" ref="20261019" dst="firmware/$1"
+            if [ -f "$dst" ] && [ "$(shasum -a 256 "$dst" | awk '{print $1}')" = "$want" ]; then
+              echo "ok      $name"
+              return 0
+            fi
+            for url in \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$ref/xe/$name" \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/xe/$name?h=$ref"; do
+              if curl -fsSL -o "$dst.part" "$url"; then
+                got="$(shasum -a 256 "$dst.part" | awk '{print $1}')"
+                if [ "$got" = "$want" ]; then
+                  mv "$dst.part" "$dst"
+                  echo "fetched $name ($url)"
+                  return 0
+                fi
+                echo "sha256 mismatch for $name from $url: $got" >&2
+              fi
+              rm -f "$dst.part"
+            done
+            echo "could not fetch $name with sha256 $want" >&2
+            return 1
+          }
+          fetch_lnl_media lnl_huc.bin   320e765cbe42b0f5f95333794a6a00a4e67246d6ad8393b59b64efdc3506cfe9
+          fetch_lnl_media lnl_gsc_1.bin b9a28846de2df43e8464cb783f965efe3a20df54da26392576583a4e0f4bbef1
+
+      - name: Run parity check and host unit tests
+        run: |
+          set -euo pipefail
+          python3 tools/parity/devices.py
+          (
+            cd kernel/IntelXe
+            c++ -std=c++17 -Wall -Wextra -Werror -o /tmp/flatccs_test tests/flatccs_test.cpp && /tmp/flatccs_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/sensors_test tests/sensors_test.cpp && /tmp/sensors_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/platform_test tests/platform_test.cpp xe_platform.cpp && /tmp/platform_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/uapi_test tests/uapi_test.cpp xe_uapi_args.cpp && /tmp/uapi_test
+            c++ -std=c++17 -Wall -Wextra -o /tmp/probe_css_test tests/probe_css_test.cpp && /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
+          )
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/backlight_test.cpp -o /tmp/backlight_test && /tmp/backlight_test
+          cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/svpark_test.c -o /tmp/svpark_test && /tmp/svpark_test
+          cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/isync_test.c -o /tmp/isync_test && /tmp/isync_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror nullmoth/plugin/tests/fetchorder_test.c -o /tmp/fetchorder_test -lm && /tmp/fetchorder_test
+
+      - name: Build IntelXe.kext and IntelXeFB.kext
         run: |
           set -euo pipefail
           EXTRA_FLAGS=""
           if [ "${{ inputs.debug }}" = "true" ]; then
             EXTRA_FLAGS="--debug"
           fi
-          python3 kernel/IntelXe/build.py --only IntelXe --output build $EXTRA_FLAGS
+          python3 kernel/IntelXe/build.py --output build $EXTRA_FLAGS
 
-      - name: Verify kext binary and Info.plist
+      - name: Verify kext binaries and Info.plist
         run: |
           set -euo pipefail
           file build/IntelXe.kext/Contents/MacOS/IntelXe
+          file build/IntelXeFB.kext/Contents/MacOS/IntelXeFB
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/IntelXe.kext/Contents/Info.plist
           /usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:XeProbe:XeProbeGuC" build/IntelXe.kext/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/IntelXeFB.kext/Contents/Info.plist
           ditto -c -k --keepParent build/IntelXe.kext build/IntelXe.kext.zip
-          shasum -a 256 build/IntelXe.kext.zip
+          ditto -c -k --keepParent build/IntelXeFB.kext build/IntelXeFB.kext.zip
+          shasum -a 256 build/IntelXe.kext.zip build/IntelXeFB.kext.zip
 
-      - name: Upload IntelXe.kext artifact
+      - name: Upload kext artifacts
         uses: actions/upload-artifact@v4
         with:
           name: IntelXe-kext-lnl
           path: |
             build/IntelXe.kext.zip
+            build/IntelXeFB.kext.zip
           retention-days: 14
