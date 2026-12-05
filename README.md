@@ -1,3 +1,101 @@
+# intel-gpu-macos-driver (`lnl-130v` — Intel Lunar Lake / Arc 130V & 140V)
+
+**English** · [简体中文](README.zh-CN.md) · [Türkçe (Upstream)](README.tr.md)
+
+> [!IMPORTANT]
+> **Lunar Lake (`Xe2_LPG`) Fork of [`yusufklncc/intel-gpu-macos-driver`](https://github.com/yusufklncc/intel-gpu-macos-driver).**  
+> This branch (`lnl-130v`) brings **Intel Lunar Lake integrated GPUs (Arc 130V / Arc 140V, Core Ultra 200V)** to daily-usable **macOS 26 Tahoe** acceleration — including Metal desktop compositing, 2.8K 120 Hz OLED display & native backlight, hardware cursor, and full Media GT 20.00 hardware video decode/encode — while preserving 100% compatibility with upstream Battlemage (`BMG-G21` / `BMG-G31`, `tools/parity/devices.py` = `0 problem(s)`).
+
+---
+
+## Supported Hardware on `lnl-130v`
+
+| GPU / Platform | PCI IDs | Status | Notes |
+| --- | --- | --- | --- |
+| **Intel Arc 130V** (Core Ultra 5 200V, Lunar Lake `Xe2_LPG 20.04`) | `8086:64a0` (`6420`/`64b0`) | ✅ **Verified Daily Driver** | Tested on H3C MegaBook 14 (Core Ultra 5 228V, 32 GB LPDDR5X-8533, 2880×1800 @ 120 Hz eDP OLED, macOS 26.7.3 Tahoe) |
+| **Intel Arc 140V** (Core Ultra 7/9 200V, Lunar Lake `Xe2_LPG 20.04`) | `8086:64a0` (`6420`/`64b0`) | 🟡 **Same Silicon / Drop-in** | Identical die, PCI ID, GuC/HuC/GSC firmware, and `HybridPM` (`0xBD`) — 8 Xe2 cores + higher clocks; untested on physical 140V hardware (reports welcome!) |
+| **Intel Arc B580 / B570 / Pro B60 / Pro B50** (Battlemage `BMG-G21`) | `8086:e20b/e20c/e211/e212` | ✅ **Preserved (Upstream)** | All upstream BMG paths preserved untouched; generic `NVMTLDriver` fixes also benefit BMG |
+
+> **Not supported by this branch**: Arrow Lake-H (`Arc 130T / 140T`, Core Ultra 200H) and Meteor Lake (`Core Ultra 100H`) use older Xe-LPG (`12.70 / 12.74`) graphics, not Xe2.
+
+---
+
+## What This Branch Adds (Highlights)
+
+### 1. Lunar Lake GPU Core (`IntelXe.kext` — M2, M3, M4)
+- **Integrated Unified-Memory Backend (`-intelxe_allow_lnl`)**: System-memory page tables/LRCs, LMEMBAR stolen DSM manager, 32-entry Xe2 PAT, LNL L3 tuning, `clflushopt` + wired system-BO pool with `movnti` zeroing, and `XeProbe` GSM noise tolerance.
+- **System-Memory Flat-CCS (`intelxe_sys_flat_ccs=2`)**: Boot-time hardware self-test (`XY_CTRL_SURF_COPY_BLT` + `MI_FLUSH_DW_CCS` + PAT 12 round-trip) and async Flat-CCS clearing across 16 rotating VA slots.
+- **Unified-Memory Cross-Process `surfvram` (`intelxe_surfvram=2`)**: Zero-copy shared IOSurface backings in system memory with Tile4 `XY_BLOCK_COPY_BLT` support and WindowServer GuC HIGH-priority promotion.
+
+### 2. Media GT 20.00 Hardware Decode & Encode (`IntelXe.kext` — M5)
+- **VCS0 + HuC `9.4.13` + GSC `cv104.1.0`**: Automatic cold-boot loading & dual authentication (GSCCS0 + PXP 4.3), unlocking Media GT **1200 MHz** full clock and hardware **H.264 / HEVC / AV1 / VP9 decode** + **H.264 / HEVC / AV1 encode** via VideoToolbox.
+- **Zero-Artifact Video (`vcs_flush_ccs=7`, `SCRATCH3_LBCF=0x20000`)**: Eliminates bottom-edge Flat-CCS sparkles in hardware-decoded video streams.
+- **Measured**: `vtencq` HEVC VBR HW encode + decode at **`108.8 fps`** (60/60 bit-exact); smooth 4K60 AVC/AV1 playback in Edge/Chrome.
+
+### 3. Display 20.00 (`IntelXeFB.kext` — Adopt-Only eDP OLED/LCD)
+- **Zero-Copy Page Flips & HiDPI**: Adopts BIOS GOP framebuffer, Xe2_LPD AUX EDID (`0x16fa10` + PICA power well), DSC 60/120 Hz LRR, 16:10 HiDPI scaling (`intelxefb_hidpi=1`), and 10-bit hardware Pipe Gamma (`nmxgamma=1`).
+- **Hardware Cursor Plane**: Native Display 20.00 hardware cursor plane (eliminates software cursor overhead).
+- **Native macOS OLED/LCD Backlight (`x^2.2` Gamma Curve)**: eDP DPCD AUX brightness control with a pure-integer 65-entry `x^2.2` perceptual LUT (`debug.intelxefb_bl_gamma=1`, runtime A/B toggle) and redundant AUX write skipping (`2082` host tests passing).
+
+### 4. `NVMTLDriver` Unified-Memory, Anti-Flicker & UI Animation Optimizations
+- **Multi-Window Anti-Flicker (`nvmtl_isync_list`)**: Removes the 8-surface implicit IOSurface fence cap per command buffer (64 inline slots + dynamic overflow), fixing Electron/Chromium background flicker under `surfvram=2`.
+- **Launchpad & Dock Animation Smoothness**:
+  - `nvmtl_fo_partition`: Axis-aligned quad-batch fast path + 16-triangle SSE2 super-box hierarchy + division-free `nsh==1` (**6.7×–10.1×** faster on CoreAnimation quad grids, **2.4×** faster on curved genie warp meshes; verified on 20,009 host tests + 220,619 upstream `fetchorder_check` pairs).
+  - `nvmtl_privpark`: Extended to recycle **mipmapped (`1..16` levels)**, depth, and MSAA private render targets (eliminates Tahoe Liquid Glass `create_variable_blur_mip_surface` per-frame BO/CCS/TLB churn).
+- **Edge 158+ GPU Sandbox Fix**: Automatic `XDG_RUNTIME_DIR` fallback + expanded `NVMTL_SURFIMP_SLOTS` (`16 -> 48`).
+
+### 5. `HybridPM.kext` & CI
+- **Lunar Lake (`0xBD`) Hybrid CPU Scaling**: Enables full P-core turbo (4.0+ GHz) with `_rdmsr_carefully` guards.
+- **GitHub Actions CI**: Pins `linux-firmware 20261019`, fetches LNL GuC/HuC/GSC, runs `devices.py` + all 9 host unit test suites, and builds both `IntelXe.kext` and `IntelXeFB.kext`.
+
+---
+
+## Real Hardware Benchmarks (Arc 130V, macOS 26.7.3 Tahoe)
+
+| Metric | Measured Result |
+| --- | --- |
+| Compute (`clbench` FP32 / `mtl_tests` copy BW) | **1880 GFLOPS** / **128.8 GB/s** |
+| Browser (`Edge` MotionMark 1.3.1) | **1335.81 @ 90 fps** (±1.92%) |
+| Desktop Window Drag (2880×1800 @ 120 Hz OLED) | **~111.4 FPS** (2.43× over unaccelerated `surfvram=0`) |
+| Video (`vtencq` HEVC VBR HW Encode + Decode) | **108.8 fps** (60/60 ok, 1200 MHz Media GT) |
+| Stability (Extended Daily Use) | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
+
+---
+
+## Quick Install & OpenCore Requirements (Lunar Lake)
+
+1. **OpenCore `EFI/OC/Kexts/`** (inject via `config.plist -> Kernel -> Add`):
+   - `IntelXe.kext` (standalone IOKit kext)
+   - `HybridPM.kext` (must load **after** `Lilu.kext`)
+   - **Disable `WhateverGreen.kext`** (`Enabled = false`), and do **not** inject `AAPL,ig-platform-id` / `device-id` under `DeviceProperties`.
+2. **Required `config.plist` settings**:
+   - `boot-args`:
+     ```text
+     idlehalt=0 tlbto_us=0 -intelxe_allow_lnl amfi_get_out_of_my_way=0x1 -nmxkeepmetal nmxgamma=1 intelxefb_hidpi=1 intelxe_surfvram=2 intelxe_sys_flat_ccs=2
+     ```
+   - `csr-active-config`: `03080000` (Data) · `SecureBootModel`: `Disabled`
+   - `Kernel -> Quirks`: `DisableIoMapper = true`, `ProvideCurrentCpuInfo = true`, `AppleXcpmCfgLock = true`
+3. **macOS System Extensions (`/Library/Extensions/` + AuxKC)** *(do NOT put in OpenCore EFI)*:
+   - Install `IntelXeFB.kext`, `NMXAccel.kext`, `NMXAGDC.kext` into `/Library/Extensions/` and rebuild AuxKC (`sudo kmutil install --update-all --force`).
+4. **macOS Userspace GPU Bundle (`/Library/GPUBundles/`)**:
+   - Install `NVMTLDriverLib.bundle` (with the latest `NVMTLDriver` ad-hoc signed via `codesign -f -s -`) and `/Library/GPUBundles/nvmtl/*` (`libvulkan_intel.dylib`, `intel_icd.json`, `libintelxeav1dec.dylib`, `libintelxevenc.dylib`, `libavcodec.63.dylib`, `libavutil.61.dylib`).
+   - Reboot so `WindowServer` reloads the new `NVMTLDriver`.
+
+---
+
+## Known Limitations on Lunar Lake
+
+- **Full S3 System Sleep / Wake**: Display sleep (`pmset displaysleepnow`) works 100%, including OLED backlight restore; full S3 sleep is deferred (Lunar Lake laptops default to S0ix Modern Standby, and `IntelXe::gpuResume()` still needs LNL GSC/HuC/1200 MHz reload + Flat-CCS suspend eviction).
+- **Safari GPU Acceleration**: Requires optional SSV system-volume install (`user/tools/ssv-install.sh`) because `com.apple.WebKit.GPU` blocks `/Library/GPUBundles`. Edge/Chrome/Firefox/Electron apps work out of the box.
+- **External Type-C Displays & DMC/DC/PSR/Media C6 Power Saving**: Not yet implemented.
+- **CLI `ffmpeg` First-Session VideoToolbox**: Because VideoToolbox copies its registry before loading Metal on the first call, pure CLI tools (`ffmpeg` / VideoProc probes) need a tiny `MTLCreateSystemDefaultDevice()` preload dylib via `DYLD_INSERT_LIBRARIES`. GUI apps (OBS, QuickTime, Edge, IINA) work automatically.
+
+---
+
+## Upstream README (Original Battlemage Project)
+
+> Everything below is the original upstream README from [`yusufklncc/intel-gpu-macos-driver`](https://github.com/yusufklncc/intel-gpu-macos-driver).
+
 # intel-gpu-macos-driver
 
 **English** · [Türkçe](README.tr.md)
