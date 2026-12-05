@@ -57,22 +57,37 @@ int main()
 	CHECK(p.mode == kModeIntelHdrNits, "LNL OLED selects Intel HDR Nits");
 	CHECK(p.hwMin == 10u && p.hwMax == mx && p.hwCur == 507u, "LNL OLED bounds & boot cur");
 
-	// 5. Monotonic perceptual curve & round-trip checks
+	// 5. Monotonic perceptual gamma-2.2 curve & round-trip checks
 	CHECK(uiToHw(p, 0) == 0u, "ui=0 -> 0 nits");
 	CHECK(uiToHw(p, 1) == 10u, "ui=1 -> minNits");
 	CHECK(uiToHw(p, kUiMax) == p.hwMax, "ui=1024 -> maxNits");
 	const uint16_t mid = uiToHw(p, 512);
-	CHECK(mid >= 125u && mid <= 145u, "50% perceptual slider ~= 134 nits (~25% linear)");
+	CHECK(mid >= 115u && mid <= 122u, "50% perceptual ui slider ~= 118 nits (x^2.2)");
 	uint16_t prev = 0;
 	for (uint32_t u = 0; u <= kUiMax; u++) {
 		const uint16_t h = uiToHw(p, u);
 		CHECK(h >= prev, "uiToHw monotonic");
 		prev = h;
 	}
+	CHECK(perceptualToHw(p, 0) == 0u, "perceptual lin=0 -> 0 nits");
+	CHECK(perceptualToHw(p, 4096) >= 10u && perceptualToHw(p, 4096) <= 13u, "step 1/16 ~= 11 nits (gentle OLED low end)");
+	CHECK(perceptualToHw(p, 32768) >= 115u && perceptualToHw(p, 32768) <= 122u, "step 8/16 ~= 118 nits (perceptual 50%)");
+	CHECK(perceptualToHw(p, 57344) >= 375u && perceptualToHw(p, 57344) <= 385u, "step 14/16 ~= 380 nits (visible high steps)");
+	CHECK(perceptualToHw(p, kLinMax) == p.hwMax, "step 16/16 == maxNits");
+	prev = 0;
+	for (uint32_t l = 0; l <= kLinMax; l += 64u) {
+		const uint16_t h = perceptualToHw(p, l);
+		CHECK(h >= prev, "perceptualToHw monotonic");
+		prev = h;
+	}
 	CHECK(hwToUi(p, 0) == 0u, "hw=0 -> ui=0");
 	CHECK(hwToUi(p, p.hwMax) == kUiMax, "hw=max -> ui=1024");
+	CHECK(hwToPerceptual(p, 0) == 0u, "hw=0 -> perceptual=0");
+	CHECK(hwToPerceptual(p, p.hwMax) == kLinMax, "hw=max -> perceptual=65536");
+	const uint32_t rtMid = hwToPerceptual(p, perceptualToHw(p, 32768));
+	CHECK(rtMid >= 32400u && rtMid <= 33200u, "hwToPerceptual(perceptualToHw(32768)) round-trips cleanly");
 	CHECK(hwToLinear(p, p.hwMax) == kLinMax, "hw=max -> linear=65536");
-	CHECK(linearToHw(p, 32768) >= 250u && linearToHw(p, 32768) <= 265u, "50% linear (32768) ~= 259 nits");
+	CHECK(linearToHw(p, 32768) >= 250u && linearToHw(p, 32768) <= 265u, "raw linear 50% (32768) ~= 259 nits");
 
 	// 6. Intel HDR Nits payload encoding (little-endian LSB, MSB)
 	uint8_t buf[2] = {};

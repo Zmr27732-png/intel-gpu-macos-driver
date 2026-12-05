@@ -471,7 +471,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	xebl::Plan fBl = {};
 	uint32_t fBlUi = xebl::kUiMax, fBlLin = xebl::kLinMax;
 	uint16_t fBlHw = 0;
-	uint32_t fBlSets = 0, fBlErrors = 0, fBlRestores = 0;
+	uint32_t fBlSets = 0, fBlSkipped = 0, fBlErrors = 0, fBlRestores = 0;
 	uint8_t fBlCap0 = 0, fBlCap1 = 0, fBlCap2 = 0, fBlCtrl = 0;
 	bool fBlAllowed = true, fBlBound = false;
 	struct BlCall { char key[24]; uint32_t val; };
@@ -1767,6 +1767,8 @@ public:
 OSDefineMetaClassAndStructors(IntelXeFramebuffer, IOFramebuffer)
 
 // macOS IODisplayParameterHandler for Lunar Lake eDP AUX OLED/LCD brightness (System Settings, Control Center, F1/F2).
+static uint32_t gBlGamma = 1;   // 1 = perceptual x^2.2 curve on linear-brightness (OLED), 0 = raw linear
+
 // Wraps IOFramebuffer's default IOFramebufferParameterHandler on IntelXeFramebuffer's "IODisplayParameters" property
 // (preserving rgsc/ggsc/bgsc/vblm) so IODisplay::start() binds it automatically without ACPI PNLF or AppleBacklight.
 class IntelXeBacklightHandler : public IODisplayParameterHandler {
@@ -1821,13 +1823,14 @@ public:
 		fFB->blNoteDisplayBound();
 		FBLOG("backlight: bound to %s, ui=%u/%u linear=%u/%u",
 		      display->getMetaClass()->getClassName(), fFB->blUiLevel(), xebl::kUiMax,
-		      fFB->blLinearLevel(), xebl::kUiMax);
+		      fFB->blLinearLevel(), xebl::kLinMax);
 		return true;
 	}
 	bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) override {
 		if (!paramName) return false;
 		if (fFB && fFB->blReady()) {
-			fFB->blNoteCall(paramName->getCStringNoCopy(), (uint32_t)value);
+			const char *kn = paramName->getCStringNoCopy();
+			fFB->blNoteCall(kn, (uint32_t)value);
 			bool handled = false;
 			if (paramName == gIODisplayBrightnessKey) {
 				if (!fFB->blSetUiLevel(value)) return false;
@@ -1837,16 +1840,18 @@ public:
 				handled = true;
 			} else if (paramName == gIODisplayUsableLinearBrightnessKey) {
 				return true;   // ceiling query/update: never overwrite actual brightness
-			} else if (paramName == gIODisplayParametersCommitKey) {
+			} else if (paramName == gIODisplayParametersCommitKey || (kn && !strcmp(kn, "flush"))) {
 				if (fOrig) (void)fOrig->doIntegerSet(params, paramName, value);
 				return true;
 			}
 			if (handled) {
 				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) {
 					writeBlKeysMutable(params);
-				} else if (fDisplay) {
-					(void)publishParams(fDisplay);
 				}
+				// Always publish a fresh mutable copy to IODisplay's registry property (never mutating an
+				// immutable collection in place, avoiding OSCollection.cpp:70) so Control Center /
+				// DisplayServices immediately observes the updated brightness level.
+				if (fDisplay) (void)publishParams(fDisplay);
 				return true;
 			}
 		}
@@ -1943,8 +1948,8 @@ void IntelXeFramebuffer::blInit()
 		return;
 	}
 	fBlHw  = fBl.hwCur;
+	fBlLin = gBlGamma ? xebl::hwToPerceptual(fBl, fBlHw) : xebl::hwToLinear(fBl, fBlHw);
 	fBlUi  = xebl::hwToUi(fBl, fBlHw);
-	fBlLin = xebl::hwToLinear(fBl, fBlHw);
 	FBLOG("backlight: %s ready, hw %u..%u (boot %u, edid %u..%u), ui %u/%u (hdr cap1=0x%02x ctrl=0x%02x)",
 	      xebl::modeName(fBl.mode), fBl.hwMin, fBl.hwMax, fBlHw, in.edidMinNits, in.edidMaxNits,
 	      fBlUi, xebl::kUiMax, fBlCap1, fBlCtrl);
@@ -1991,14 +1996,18 @@ bool IntelXeFramebuffer::blSetUiLevel(uint32_t ui)
 {
 	if (!blReady()) return false;
 	if (ui > xebl::kUiMax) ui = xebl::kUiMax;
-	const uint16_t hw = xebl::uiToHw(fBl, ui);
+	const uint32_t lin = (ui >= xebl::kUiMax) ? xebl::kLinMax : (ui << 6);
+	const uint16_t hw = gBlGamma ? xebl::perceptualToHw(fBl, lin) : xebl::linearToHw(fBl, lin);
 	bool ok = true;
 	dispLock();
+	const uint16_t prevHw = fBlHw;
 	fBlUi = ui;
+	fBlLin = lin;
 	fBlHw = hw;
-	fBlLin = xebl::hwToLinear(fBl, hw);
-	if (!fBlanked) ok = blWriteHwLocked(hw, false);
-	if (ok) fBlSets++;
+	if (!fBlanked) {
+		if (hw == prevHw) fBlSkipped++;
+		else { ok = blWriteHwLocked(hw, false); if (ok) fBlSets++; }
+	}
 	dispUnlock();
 	return ok;
 }
@@ -2007,14 +2016,18 @@ bool IntelXeFramebuffer::blSetLinearLevel(uint32_t lin)
 {
 	if (!blReady()) return false;
 	if (lin > xebl::kLinMax) lin = xebl::kLinMax;
-	const uint16_t hw = xebl::linearToHw(fBl, lin);
+	const uint16_t hw = gBlGamma ? xebl::perceptualToHw(fBl, lin) : xebl::linearToHw(fBl, lin);
 	bool ok = true;
 	dispLock();
+	const uint16_t prevHw = fBlHw;
 	fBlLin = lin;
 	fBlHw = hw;
-	fBlUi = xebl::hwToUi(fBl, hw);
-	if (!fBlanked) ok = blWriteHwLocked(hw, false);
-	if (ok) fBlSets++;
+	fBlUi = (lin == 0) ? 0u : ((lin >= xebl::kLinMax) ? xebl::kUiMax : ((lin + 32u) >> 6));
+	if (lin > 0 && fBlUi == 0) fBlUi = 1u;
+	if (!fBlanked) {
+		if (hw == prevHw) fBlSkipped++;
+		else { ok = blWriteHwLocked(hw, false); if (ok) fBlSets++; }
+	}
 	dispUnlock();
 	return ok;
 }
@@ -2022,11 +2035,11 @@ bool IntelXeFramebuffer::blSetLinearLevel(uint32_t lin)
 int IntelXeFramebuffer::blInfo(char *buf, size_t len)
 {
 	int n = snprintf(buf, len,
-		"mode %s, allowed %d, bound %d, hw %u (%u..%u), ui %u/%u, linear %u/%u | "
-		"hdr cap0 0x%02x cap1 0x%02x cap2 0x%02x ctrl 0x%02x | sets %u, restores %u, errors %u | hist",
-		xebl::modeName(fBl.mode), fBlAllowed ? 1 : 0, fBlBound ? 1 : 0,
+		"mode %s, allowed %d, bound %d, gamma %u, hw %u (%u..%u), ui %u/%u, linear %u/%u | "
+		"hdr cap0 0x%02x cap1 0x%02x cap2 0x%02x ctrl 0x%02x | sets %u (skip %u), restores %u, errors %u | hist",
+		xebl::modeName(fBl.mode), fBlAllowed ? 1 : 0, fBlBound ? 1 : 0, gBlGamma ? 1u : 0u,
 		fBlHw, fBl.hwMin, fBl.hwMax, fBlUi, xebl::kUiMax, fBlLin, xebl::kLinMax,
-		fBlCap0, fBlCap1, fBlCap2, fBlCtrl, fBlSets, fBlRestores, fBlErrors);
+		fBlCap0, fBlCap1, fBlCap2, fBlCtrl, fBlSets, fBlSkipped, fBlRestores, fBlErrors);
 	if (n < 0) n = 0;
 	const uint32_t cnt = fBlHistN < 8u ? fBlHistN : 8u;
 	const uint32_t start = fBlHistN - cnt;
@@ -2073,6 +2086,8 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_bl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int intelxefb_blinfo SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_blinfo, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_blinfo, "A",
             "eDP AUX backlight protocol, nits range, current level and counters");
+SYSCTL_UINT(_debug, OID_AUTO, intelxefb_bl_gamma, CTLFLAG_RW | CTLFLAG_LOCKED, &gBlGamma, 0,
+            "eDP AUX backlight curve: 1 = perceptual x^2.2 (OLED default), 0 = raw linear");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_peek, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_peek, "IU",
             "write: MMIO offset to read; read: the register at that offset");
 
@@ -4287,7 +4302,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_cropxy); sysctl_register_oid(&sysctl__debug_intelxefb_crop);
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
-	sysctl_register_oid(&sysctl__debug_intelxefb_bl); sysctl_register_oid(&sysctl__debug_intelxefb_blinfo);
+	sysctl_register_oid(&sysctl__debug_intelxefb_bl); sysctl_register_oid(&sysctl__debug_intelxefb_blinfo); sysctl_register_oid(&sysctl__debug_intelxefb_bl_gamma);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -4388,7 +4403,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_cropxy); sysctl_unregister_oid(&sysctl__debug_intelxefb_crop);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_bl); sysctl_unregister_oid(&sysctl__debug_intelxefb_blinfo);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_bl); sysctl_unregister_oid(&sysctl__debug_intelxefb_blinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_bl_gamma);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);

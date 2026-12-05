@@ -171,20 +171,55 @@ static inline Plan computePlan(const ProbeInput &in)
 	return p;
 }
 
-// Perceptual macOS slider [0..kUiMax] -> hardware level [0, hwMin..hwMax].
-// Quadratic gamma (y = x^2) gives smooth, natural OLED dimming steps across the entire F1/F2 range.
-static inline uint16_t uiToHw(const Plan &p, uint32_t ui)
+// Pure-integer perceptual gamma 2.2 LUT: round((i / 64.0)^2.2 * 65536) for i in [0..64].
+// macOS 26 CoreDisplay drives built-in non-Apple panels by sending uniform 16-step values
+// (multiples of 4096 = 65536/16) to "linear-brightness". Applying x^2.2 in integer math
+// gives perceptually uniform steps on OLED panels (11 -> 15 -> ... -> 118 -> ... -> 507 nits)
+// while keeping the panel strictly inside its EDID-rated [hwMin, hwMax] range.
+static constexpr uint32_t kGamma22Lut[65] = {
+	    0u,     7u,    32u,    78u,   147u,   240u,   359u,   504u,
+	  676u,   875u,  1104u,  1361u,  1648u,  1966u,  2314u,  2693u,
+	 3104u,  3547u,  4022u,  4530u,  5072u,  5646u,  6255u,  6897u,
+	 7574u,  8286u,  9033u,  9815u, 10632u, 11486u, 12375u, 13301u,
+	14263u, 15262u, 16298u, 17371u, 18482u, 19630u, 20817u, 22041u,
+	23303u, 24604u, 25944u, 27322u, 28740u, 30196u, 31692u, 33228u,
+	34803u, 36418u, 38073u, 39768u, 41504u, 43280u, 45097u, 46955u,
+	48854u, 50794u, 52775u, 54797u, 56861u, 58967u, 61115u, 63304u,
+	65536u,
+};
+
+// Map perceptual slider x in [0..kLinMax] -> linear fraction y in [0..kLinMax] via x^2.2.
+static inline uint32_t gamma22Forward(uint32_t x)
 {
-	if (p.mode == kModeNone || p.hwMax == 0) return 0;
-	if (ui == 0) return 0;
-	if (ui >= kUiMax) return p.hwMax;
-	const uint64_t span = (uint64_t)(p.hwMax - p.hwMin);
-	const uint64_t num = span * (uint64_t)ui * (uint64_t)ui + ((uint64_t)kUiMax * kUiMax) / 2u;
-	const uint64_t hw = (uint64_t)p.hwMin + num / ((uint64_t)kUiMax * kUiMax);
-	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
+	if (x == 0) return 0;
+	if (x >= kLinMax) return kLinMax;
+	const uint32_t idx = x >> 10;       // 0..63 (each bucket = 1024)
+	const uint32_t rem = x & 1023u;
+	const uint32_t y0 = kGamma22Lut[idx];
+	const uint32_t y1 = kGamma22Lut[idx + 1u];
+	return y0 + ((y1 - y0) * rem + 512u) / 1024u;
 }
 
-// Linear macOS slider [0..kLinMax] -> hardware level [0, hwMin..hwMax].
+// Inverse of gamma22Forward: linear fraction y in [0..kLinMax] -> perceptual x in [0..kLinMax].
+static inline uint32_t gamma22Inverse(uint32_t y)
+{
+	if (y == 0) return 0;
+	if (y >= kLinMax) return kLinMax;
+	uint32_t lo = 0, hi = 63u;
+	while (lo < hi) {
+		const uint32_t mid = lo + (hi - lo + 1u) / 2u;
+		if (kGamma22Lut[mid] <= y) lo = mid;
+		else hi = mid - 1u;
+	}
+	const uint32_t y0 = kGamma22Lut[lo];
+	const uint32_t y1 = kGamma22Lut[lo + 1u];
+	const uint32_t dy = y1 - y0;
+	const uint32_t frac = dy ? ((y - y0) * 1024u + dy / 2u) / dy : 0u;
+	const uint32_t x = (lo << 10) + frac;
+	return x > kLinMax ? kLinMax : x;
+}
+
+// Pure linear [0..kLinMax] -> hardware level [0, hwMin..hwMax] (A/B fallback when bl_gamma=0).
 static inline uint16_t linearToHw(const Plan &p, uint32_t lin)
 {
 	if (p.mode == kModeNone || p.hwMax == 0) return 0;
@@ -195,29 +230,24 @@ static inline uint16_t linearToHw(const Plan &p, uint32_t lin)
 	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
 }
 
-// Integer square root (floor) for 64-bit unsigned, zero FPU/SSE.
-static inline uint32_t isqrt64(uint64_t x)
+// Perceptual gamma-2.2 slider [0..kLinMax] -> hardware level [0, hwMin..hwMax].
+static inline uint16_t perceptualToHw(const Plan &p, uint32_t slider)
 {
-	uint64_t lo = 0, hi = (x < (1ull << 32)) ? x : (1ull << 32);
-	while (lo < hi) {
-		const uint64_t mid = lo + (hi - lo + 1u) / 2u;
-		if (mid <= x / mid) lo = mid;
-		else hi = mid - 1u;
-	}
-	return (uint32_t)lo;
+	if (p.mode == kModeNone || p.hwMax == 0) return 0;
+	if (slider == 0) return 0;
+	if (slider >= kLinMax) return p.hwMax;
+	const uint32_t lin = gamma22Forward(slider);
+	const uint64_t span = (uint64_t)(p.hwMax - p.hwMin);
+	const uint64_t hw = (uint64_t)p.hwMin + (span * lin + kLinMax / 2u) / kLinMax;
+	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
 }
 
-static inline uint32_t hwToUi(const Plan &p, uint16_t hw)
+// Perceptual macOS "brightness" slider [0..kUiMax] -> hardware level [0, hwMin..hwMax].
+static inline uint16_t uiToHw(const Plan &p, uint32_t ui)
 {
-	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
-	if (hw >= p.hwMax) return kUiMax;
-	if (hw <= p.hwMin) return 1u;
-	const uint64_t span = (uint64_t)(p.hwMax - p.hwMin);
-	const uint64_t frac2 = ((uint64_t)(hw - p.hwMin) * (uint64_t)kUiMax * kUiMax + span / 2u) / span;
-	uint32_t ui = isqrt64(frac2);
-	if (ui == 0) ui = 1u;
-	if (ui > kUiMax) ui = kUiMax;
-	return ui;
+	if (p.mode == kModeNone || p.hwMax == 0 || ui == 0) return 0;
+	if (ui >= kUiMax) return p.hwMax;
+	return perceptualToHw(p, ui << 6);
 }
 
 static inline uint32_t hwToLinear(const Plan &p, uint16_t hw)
@@ -230,6 +260,28 @@ static inline uint32_t hwToLinear(const Plan &p, uint16_t hw)
 	if (lin == 0) lin = 1u;
 	if (lin > kLinMax) lin = kLinMax;
 	return lin;
+}
+
+static inline uint32_t hwToPerceptual(const Plan &p, uint16_t hw)
+{
+	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
+	if (hw >= p.hwMax) return kLinMax;
+	if (hw <= p.hwMin) return 1u;
+	uint32_t x = gamma22Inverse(hwToLinear(p, hw));
+	if (x == 0) x = 1u;
+	if (x > kLinMax) x = kLinMax;
+	return x;
+}
+
+static inline uint32_t hwToUi(const Plan &p, uint16_t hw)
+{
+	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
+	if (hw >= p.hwMax) return kUiMax;
+	if (hw <= p.hwMin) return 1u;
+	uint32_t ui = (hwToPerceptual(p, hw) + 32u) >> 6;
+	if (ui == 0) ui = 1u;
+	if (ui > kUiMax) ui = kUiMax;
+	return ui;
 }
 
 // Encode hardware level into the 2-byte DPCD payload (little-endian for Intel HDR nits, big-endian for VESA AUX).
