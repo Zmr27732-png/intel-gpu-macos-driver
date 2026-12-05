@@ -91,13 +91,17 @@ int main(void) {
     CHECK(nvmtl_svpark_take_locked(&tbl, &k1, 1, now + 3000, fake_refcnt, &out, dead, &nd, NVMTL_SVPARK_SLOTS) == 1, "take LIFO 2");
     CHECK(out.buf_tag == 11, "LIFO returns older (11)");
 
-    /* 3. Tile4 entry: reader_ok=1 hits, reader_ok=0 misses */
+    /* 3. Tile4 entry: read-only (writable=0) hits reader only; writable=1 hits both writer and reader */
     nvmtl_svpark_ent et = make_ent(k1, 1, 65536, 33);
     nd = 0;
     CHECK(nvmtl_svpark_put_locked(&tbl, &et, now, fake_refcnt, dead, &nd, NVMTL_SVPARK_SLOTS) == 1, "put Tile4");
-    CHECK(nvmtl_svpark_take_locked(&tbl, &k1, 0, now + 1000, fake_refcnt, &out, dead, &nd, NVMTL_SVPARK_SLOTS) == 0, "Tile4 writer misses");
+    CHECK(nvmtl_svpark_take_locked(&tbl, &k1, 0, now + 1000, fake_refcnt, &out, dead, &nd, NVMTL_SVPARK_SLOTS) == 0, "Tile4 ro writer misses");
     CHECK(nvmtl_svpark_take_locked(&tbl, &k1, 1, now + 1000, fake_refcnt, &out, dead, &nd, NVMTL_SVPARK_SLOTS) == 1, "Tile4 reader hits");
     CHECK(out.tiled == 1 && out.buf_tag == 33, "Tile4 payload");
+    et.writable = 1;
+    CHECK(nvmtl_svpark_put_locked(&tbl, &et, now + 2000, fake_refcnt, dead, &nd, NVMTL_SVPARK_SLOTS) == 1, "put Tile4 writable");
+    CHECK(nvmtl_svpark_take_locked(&tbl, &k1, 0, now + 3000, fake_refcnt, &out, dead, &nd, NVMTL_SVPARK_SLOTS) == 1, "Tile4 writable writer hits");
+    CHECK(out.tiled == 1 && out.writable == 1, "Tile4 writable payload");
 
     /* 4. Dead-surface fast expiry (rc <= 1 after last_ns) vs live surface (idle_ns) */
     FakeSurf s_dead = { 1 }, s_live = { 2 };
@@ -159,12 +163,21 @@ int main(void) {
     nvmtl_privpark_ent pdead[NVMTL_PRIVPARK_SLOTS + 4], pout;
     nvmtl_privpark_init(&pt);
     nvmtl_privpark_key pk1 = { 2880, 1800, 44, 4, 0, 1, 0, 1, 0 };
-    nvmtl_privpark_ent pe1 = { pk1, 20736000, 0, 501 };
-    nvmtl_privpark_ent pe2 = { pk1, 20736000, 0, 502 };
+    nvmtl_privpark_ent pe1 = { pk1, 20736000, 0, 10, 501 };
+    nvmtl_privpark_ent pe2 = { pk1, 20736000, 0, 20, 502 };
     nd = 0;
     CHECK(nvmtl_privpark_put_locked(&pt, &pe1, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv put 1");
     CHECK(nvmtl_privpark_put_locked(&pt, &pe2, now + 500, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv put 2");
     CHECK(pt.count == 2 && pt.bytes == 41472000, "priv count/bytes");
+
+    /* GPU submission fence safety: never reuse an entry whose seq > sub_wm */
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pk1, now + 1000, 5, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "priv in-flight rejected (wm 5)");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pk1, now + 1000, 15, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 501, "priv ready seq 10 hits (wm 15)");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pk1, now + 1000, 15, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "priv in-flight seq 20 still rejected");
+    CHECK(nvmtl_privpark_take_ready_locked(&pt, &pk1, now + 1000, 20, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1 && pout.img_tag == 502, "priv ready seq 20 hits (wm 20)");
+    CHECK(pt.count == 0 && pt.bytes == 0, "priv empty after seq test");
+    CHECK(nvmtl_privpark_put_locked(&pt, &pe1, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv re-put 1");
+    CHECK(nvmtl_privpark_put_locked(&pt, &pe2, now + 500, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv re-put 2");
 
     nvmtl_privpark_key pkm = pk1; pkm.stex = 0;
     CHECK(nvmtl_privpark_take_locked(&pt, &pkm, now + 1000, &pout, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 0, "priv stex mismatch");
@@ -177,9 +190,9 @@ int main(void) {
     nvmtl_privpark_key pkd4 = { 512, 512, 126, 0, 0, 0, 1, 4, 2 };
     nvmtl_privpark_key pkds = { 512, 512, 126, 0, 0, 0, 1, 1, 6 };
     nvmtl_privpark_key pkc4 = { 512, 512, 44,  4, 0, 0, 0, 4, 0 };
-    nvmtl_privpark_ent ed1 = { pkd1, 1048576, 0, 701 };
-    nvmtl_privpark_ent ed4 = { pkd4, 4194304, 0, 702 };
-    nvmtl_privpark_ent ec4 = { pkc4, 4194304, 0, 703 };
+    nvmtl_privpark_ent ed1 = { pkd1, 1048576, 0, 0, 701 };
+    nvmtl_privpark_ent ed4 = { pkd4, 4194304, 0, 0, 702 };
+    nvmtl_privpark_ent ec4 = { pkc4, 4194304, 0, 0, 703 };
     nd = 0;
     CHECK(nvmtl_privpark_put_locked(&pt, &ed1, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "depth 1x put");
     CHECK(nvmtl_privpark_put_locked(&pt, &ed4, now + 100, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "depth 4x put");
@@ -197,9 +210,9 @@ int main(void) {
     /* privpark idle expiry + byte LRU */
     pt.max_bytes = 50000000;
     nvmtl_privpark_key pk2 = { 1440, 900, 44, 4, 0, 1, 0, 1, 0 };
-    nvmtl_privpark_ent pa = { pk1, 25000000, 0, 601 };
-    nvmtl_privpark_ent pb = { pk2, 25000000, 0, 602 };
-    nvmtl_privpark_ent pc = { pk2, 30000000, 0, 603 };
+    nvmtl_privpark_ent pa = { pk1, 25000000, 0, 0, 601 };
+    nvmtl_privpark_ent pb = { pk2, 25000000, 0, 0, 602 };
+    nvmtl_privpark_ent pc = { pk2, 30000000, 0, 0, 603 };
     nd = 0;
     CHECK(nvmtl_privpark_put_locked(&pt, &pa, now, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv pa");
     CHECK(nvmtl_privpark_put_locked(&pt, &pb, now + 1000, pdead, &nd, NVMTL_PRIVPARK_SLOTS) == 1, "priv pb");

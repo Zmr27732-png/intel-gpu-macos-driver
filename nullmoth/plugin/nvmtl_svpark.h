@@ -77,6 +77,7 @@ typedef struct {
 typedef struct {
     nvmtl_svpark_key key;
     uint8_t tiled;
+    uint8_t writable;   /* 1: VkImage created with render=1 (safe for both writers and readers) */
     size_t bytes;
     uint64_t used;
 #ifndef NVMTL_SVPARK_HOST_TEST
@@ -171,7 +172,7 @@ static inline int nvmtl_svpark_take_locked(nvmtl_svpark_table *t, const nvmtl_sv
     uint32_t i = 0;
     while (i < t->count) {
         nvmtl_svpark_ent *e = &t->slots[i];
-        const int match = nvmtl_svpark_key_eq(&e->key, key) && (!e->tiled || (reader_ok && !key->a8));
+        const int match = nvmtl_svpark_key_eq(&e->key, key) && (!e->tiled || (!key->a8 && (reader_ok || e->writable)));
         if (!match && nvmtl_svpark_is_expired(t, e, now, refcnt_fn)) {
             if (!dead || !nd || *nd < max_dead) {
                 if (best == (int)(t->count - 1)) best = (int)i;
@@ -264,6 +265,7 @@ typedef struct {
     nvmtl_privpark_key key;
     size_t bytes;
     uint64_t used;
+    uint64_t seq;       /* GPU submission sequence when parked; only reusable once sub_wm >= seq */
 #ifndef NVMTL_SVPARK_HOST_TEST
     nvk_image img;
 #else
@@ -325,15 +327,15 @@ static inline void nvmtl_privpark_sweep_locked(nvmtl_privpark_table *t, uint64_t
     }
 }
 
-static inline int nvmtl_privpark_take_locked(nvmtl_privpark_table *t, const nvmtl_privpark_key *key,
-                                             uint64_t now, nvmtl_privpark_ent *out,
-                                             nvmtl_privpark_ent *dead, uint32_t *nd, uint32_t max_dead)
+static inline int nvmtl_privpark_take_ready_locked(nvmtl_privpark_table *t, const nvmtl_privpark_key *key,
+                                                   uint64_t now, uint64_t sub_wm, nvmtl_privpark_ent *out,
+                                                   nvmtl_privpark_ent *dead, uint32_t *nd, uint32_t max_dead)
 {
     int best = -1;
     uint32_t i = 0;
     while (i < t->count) {
         nvmtl_privpark_ent *e = &t->slots[i];
-        const int match = nvmtl_privpark_key_eq(&e->key, key);
+        const int match = nvmtl_privpark_key_eq(&e->key, key) && e->seq <= sub_wm;
         if (!match && now > e->used && (now - e->used) > t->idle_ns) {
             if (!dead || !nd || *nd < max_dead) {
                 if (best == (int)(t->count - 1)) best = (int)i;
@@ -356,6 +358,13 @@ static inline int nvmtl_privpark_take_locked(nvmtl_privpark_table *t, const nvmt
     }
     t->misses++;
     return 0;
+}
+
+static inline int nvmtl_privpark_take_locked(nvmtl_privpark_table *t, const nvmtl_privpark_key *key,
+                                             uint64_t now, nvmtl_privpark_ent *out,
+                                             nvmtl_privpark_ent *dead, uint32_t *nd, uint32_t max_dead)
+{
+    return nvmtl_privpark_take_ready_locked(t, key, now, UINT64_MAX, out, dead, nd, max_dead);
 }
 
 static inline int nvmtl_privpark_put_locked(nvmtl_privpark_table *t, const nvmtl_privpark_ent *in,

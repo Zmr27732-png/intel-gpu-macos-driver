@@ -1690,6 +1690,24 @@ static uint64_t nvmtl_privpark_idle_ns(void)
     }
     return idle_ns;
 }
+static int nvmtl_sv_tile4_on(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        (void)nvmtl_vk_init();
+        const char *e = getenv("NVMTL_SV_TILE4");
+        if (e && e[0]) {
+            cached = e[0] != '0';
+        } else {
+            /* On Intel unified memory (LNL), render app IOSurfaces directly in Tile4 (I915_FORMAT_MOD_4_TILED via
+               Mesa 0083) instead of untiled LINEAR: +35% faster GPU rendering and tiled WindowServer sampling.
+               Discrete GPUs (BMG) keep default 0 unless NVMTL_SV_TILE4=1 is set. */
+            cached = (nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_is_integrated()) ? 1 : 0;
+        }
+        nvlog("surfvram: Tile4 creator backings %s (NVMTL_SV_TILE4=%s)", cached ? "ON" : "off", e ? e : "default");
+    }
+    return cached;
+}
 static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex,
                                   uint8_t depth, uint8_t samples, uint8_t aspect, nvk_image *out_img)
 {
@@ -1699,12 +1717,13 @@ static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t
                                depth, samples ? samples : 1u, aspect };
     const uint64_t idle_ns = nvmtl_privpark_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t sub_wm = nvmtl_vk_sub_wm();
     nvmtl_privpark_ent out, dead[NVMTL_PRIVPARK_SLOTS];
     uint32_t nd = 0;
     uint64_t hits = 0, misses = 0, parked = 0, evicted = 0; uint32_t live = 0; size_t bytes = 0;
     os_unfair_lock_lock(&g_privpark_lock);
     if (!g_privpark_inited) { nvmtl_privpark_init(&g_privpark); g_privpark.idle_ns = idle_ns; g_privpark_inited = 1; }
-    const int hit = nvmtl_privpark_take_locked(&g_privpark, &key, now, &out, dead, &nd, NVMTL_PRIVPARK_SLOTS);
+    const int hit = nvmtl_privpark_take_ready_locked(&g_privpark, &key, now, sub_wm, &out, dead, &nd, NVMTL_PRIVPARK_SLOTS);
     hits = g_privpark.hits; misses = g_privpark.misses; parked = g_privpark.parked; evicted = g_privpark.evicted;
     live = g_privpark.count; bytes = g_privpark.bytes;
     atomic_store_explicit(&g_privpark_live, live, memory_order_relaxed);
@@ -1736,6 +1755,7 @@ static int nvmtl_privpark_put_tex(NVMTLTexture *t)
     in.key.samples = t->_privSamples ? t->_privSamples : 1u;
     in.key.aspect = is_depth ? t->_privAspect : 0u;
     in.bytes = bytes;
+    in.seq = nvmtl_vk_sub_seq();
     in.img = t->_i;
     const uint64_t idle_ns = nvmtl_privpark_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1782,7 +1802,7 @@ static void nvmtl_svpark_reap_periodic(void)
 }
 static int nvmtl_svpark_take(IOSurfaceRef surf, uint32_t sid, uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp,
                              size_t row, int a8, int stex, int reader_ok,
-                             nvk_buffer *out_buf, nvk_image *out_img, uint8_t *out_tiled)
+                             nvk_buffer *out_buf, nvk_image *out_img, uint8_t *out_tiled, uint8_t *out_writable)
 {
     if (!nvmtl_svpark_on() || !surf || !sid) return 0;
     nvmtl_svpark_key key;
@@ -1807,6 +1827,7 @@ static int nvmtl_svpark_take(IOSurfaceRef surf, uint32_t sid, uint32_t w, uint32
     *out_buf = out.buf;
     *out_img = out.img;
     if (out_tiled) *out_tiled = out.tiled;
+    if (out_writable) *out_writable = out.writable;
     CFRelease((IOSurfaceRef)out.key.surf);   /* caller holds surf and NVMTLTexture takes its own CFRetain */
     return 1;
 }
@@ -1830,6 +1851,7 @@ static int nvmtl_svpark_put_tex(NVMTLTexture *t)
     in.key.a8 = t->_vramA8;
     in.key.stex = t->_vramStex;
     in.tiled = t->_vramTiled;
+    in.writable = t->_vramWritable;
     in.bytes = t->_vramBuf.size;
     in.buf = t->_vramBuf;
     in.img = t->_i;
@@ -1870,10 +1892,10 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             // for the backing's creation; it only composites them)
             const int reader = !writer || (getprogname() && !strcmp(getprogname(), "WindowServer"));
             nvk_buffer vb;
-            uint8_t ptiled = 0;
-            if (nvmtl_svpark_take(surf, sid, w, h, vkf, bpp, row, a8, stex, reader, &vb, &t->_i, &ptiled)) {
+            uint8_t ptiled = 0, pwritable = 0;
+            if (nvmtl_svpark_take(surf, sid, w, h, vkf, bpp, row, a8, stex, reader, &vb, &t->_i, &ptiled, &pwritable)) {
                 t->_vramBuf = vb; t->_vramOn = YES; t->_vramRow = row;
-                t->_vramTiled = ptiled; t->_vramA8 = (uint8_t)(a8 != 0); t->_vramStex = (uint8_t)(stex != 0);
+                t->_vramTiled = ptiled; t->_vramWritable = pwritable; t->_vramA8 = (uint8_t)(a8 != 0); t->_vramStex = (uint8_t)(stex != 0);
                 g_surf_vram++;
                 uint32_t seed = IOSurfaceGetSeed(surf);
                 int current = nvmtl_vram_tag_current(surf, 0, seed);
@@ -1882,22 +1904,27 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             }
             nvmtl_vram_layout lay;
             const size_t sv_bytes = row * h;
+            const uint32_t cpp = bpp ? bpp : 4u;
+            const int sv_t4_on = nvmtl_sv_tile4_on();
+            const int want_t4 = (!reader && sv_t4_on && !a8 && cpp == 4u && w >= 64u && h >= 64u &&
+                                 w <= 16384u && h <= 16384u && row <= UINT32_MAX && row >= (size_t)w * 4u);
             const int sv_neg = writer && nvmtl_svneg_hit(sid, surf, sv_bytes);
-            if (!sv_neg && !nvmtl_vk_surface_vram_layout(sid, 0, sv_bytes, writer, &vb, &lay)) {
-                // A Tile4 backing (a Vulkan swapchain image, SURFACE_VRAM2) is read through a Tile4 image of exactly its
-                // size and texel size; any other wrapper of it (another size, a view of another texel size, a writer)
-                // keeps the private image and copies, whose CPU-lock page-off the kernel detiles.
+            if (!sv_neg && !nvmtl_vk_surface_vram_layout_ex(sid, 0, sv_bytes, writer, want_t4, w, h, cpp, (uint32_t)row, &vb, &lay)) {
+                // A Tile4 backing (Mesa 0083 creator or Vulkan swapchain, SURFACE_VRAM2) is bound through a Tile4 image
+                // of exactly its size and texel size; readers sample it tiled, and writers render tiled when NVMTL_SV_TILE4
+                // is active. Any mismatch falls back to the private image (kernel detiles on CPU-lock page-off).
                 const int tiled = lay.modifier != 0;
-                const int fits = !tiled || (lay.width == w && lay.height == h && lay.cpp == (bpp ? bpp : 4) && reader && !a8);
+                const int fits = !tiled || (lay.width == w && lay.height == h && lay.cpp == cpp && !a8 && (reader || sv_t4_on));
                 if (tiled && !fits) {
                     static unsigned nt; if (nt++ < 8 || nt % 1000 == 0)
                         nvlog("item 7: surface %u is Tile4 %ux%u cpp %u; a %ux%u cpp %u %s wrapper keeps a private image", (unsigned)sid,
-                              lay.width, lay.height, lay.cpp, w, h, bpp ? bpp : 4, writer ? "writing" : "reading");
+                              lay.width, lay.height, lay.cpp, w, h, cpp, writer ? "writing" : "reading");
                 }
-                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, 0, 0, &vb, lay.modifier, lay.pitch, &t->_i)
+                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, !reader ? stex : 0, !reader ? 1 : 0, &vb, lay.modifier, lay.pitch, &t->_i)
                                     : nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i))) {
                     t->_vramBuf = vb; t->_vramOn = YES; t->_vramRow = row;
-                    t->_vramTiled = (uint8_t)(tiled != 0); t->_vramA8 = (uint8_t)(a8 != 0); t->_vramStex = (uint8_t)(stex != 0);
+                    t->_vramTiled = (uint8_t)(tiled != 0); t->_vramWritable = (uint8_t)(!tiled || !reader);
+                    t->_vramA8 = (uint8_t)(a8 != 0); t->_vramStex = (uint8_t)(stex != 0);
                     g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);

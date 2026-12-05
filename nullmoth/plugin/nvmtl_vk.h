@@ -542,6 +542,8 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
 void nvmtl_vk_image_destroy(nvk_image *i);
 int nvmtl_vk_defer_image_free(nvk_image *img, nvk_buffer *buf);   /* svfix2: free after the submissions made so far; 0 = not deferred */
+uint64_t nvmtl_vk_sub_seq(void);
+uint64_t nvmtl_vk_sub_wm(void);
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
 // is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
 void nvmtl_vk_image_upload_barrier(nvk_image *img);
@@ -607,6 +609,9 @@ int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, in
 /* the layout of a backing its creator renders tiled (modifier 0: linear, the IOSurface's own row pitch) */
 typedef struct { uint64_t modifier; uint32_t pitch, cpp, width, height; } nvmtl_vram_layout;
 int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay);
+int nvmtl_vk_surface_vram_layout_ex(uint32_t surfaceID, uint32_t plane, size_t need, int create, int want_tile4,
+                                    uint32_t w, uint32_t h, uint32_t cpp, uint32_t lin_pitch,
+                                    nvk_buffer *out, nvmtl_vram_layout *lay);
 int nvmtl_vk_image_create_buffer_alias_tiled(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                              const nvk_buffer *b, uint64_t modifier, size_t pitch, nvk_image *out);
 /* 1: B580 VRAM-shared IOSurfaces are on in this process (debug.intelxe.surfvram, Mesa 0014) */

@@ -1607,6 +1607,8 @@ static int nvmtl_sub_is_done(uint64_t s)
     pthread_mutex_lock(&g_sub_lock); const int d = g_sub_done[s % NVMTL_SUBRING] == s; pthread_mutex_unlock(&g_sub_lock);
     return d;
 }
+uint64_t nvmtl_vk_sub_seq(void) { return __atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE); }
+uint64_t nvmtl_vk_sub_wm(void)  { return atomic_load(&g_sub_wm); }
 static int nvmtl_reuse_check(void)
 {
     static int on = -1;
@@ -2981,34 +2983,53 @@ int nvmtl_vk_accel_surface_wait(void)
     return on == 1;
 }
 static int nvmtl_vk_buffer_vram_type(uint32_t bits);
-/* B580: the surface's VRAM backing through Mesa's staged import (create: this process will write the surface and makes
-   the backing if it has none; otherwise only an existing backing is imported). The memory type is one a linear image
-   accepts (the backing is uncompressed). */
-static int nvmtl_vk_surface_vram_anv(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out,
-                                     nvmtl_vram_layout *lay)
+/* B580/LNL: the surface's VRAM/shared backing through Mesa's staged import (create: this process will write the surface
+   and makes the backing if it has none; otherwise only an existing backing is imported). When want_tile4 != 0 on a
+   creator with 4-byte pixels, asks Mesa 0083 (NVMTL_ANV_SURFACE_VRAM_WANT_TILE4 = 1<<8) for an I915_FORMAT_MOD_4_TILED
+   backing when the compositor reads layouts (INTELXE_CAP_SURFACE_VRAM_LAYOUT = 1); falls back cleanly to linear if
+   refused or unsupported. */
+static int nvmtl_vk_surface_vram_anv(uint32_t surfaceID, uint32_t plane, size_t need, int create, int want_tile4,
+                                     uint32_t w, uint32_t h, uint32_t cpp, uint32_t lin_pitch,
+                                     nvk_buffer *out, nvmtl_vram_layout *lay)
 {
     const uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
     (void)nvmtl_vk_buffer_vram_type(all);   /* fills g_linear_types */
     const int mt = memtype(g_linear_types ? g_linear_types : all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) return -1;
+    const size_t orig_need = need;
+    int try_t4 = (create && want_tile4 && lay && cpp == 4u && w >= 64u && h >= 64u &&
+                  w <= 16384u && h <= 16384u && lin_pitch >= w * 4u);
+retry_linear:;
+    size_t alloc_need = orig_need;
+    uint32_t qflags = create ? 1u : 0u;
+    if (try_t4) {
+        const uint32_t tpitch = (w * 4u + 127u) & ~127u;
+        const uint64_t tneed = (uint64_t)tpitch * (((uint64_t)h + 31u) & ~31ull);
+        if (tneed > alloc_need) alloc_need = (size_t)tneed;
+        qflags |= (1u << 8);   /* NVMTL_ANV_SURFACE_VRAM_WANT_TILE4 (Mesa 0083) */
+    }
     /* version 2 when the caller reads layouts (a Mesa without it refuses the stage: version 1, linear only) */
-    struct nvmtl_anv_surface_vram_req q = { lay ? 2u : 1u, surfaceID, plane, create ? 1u : 0u, (uint64_t)need, 0, 0, -1,
-                                            0, 0, 0, 0, 0, 0, 0 };
-    if (lay && panv_vram_stage(g_dev, &q) != VK_SUCCESS) q.version = 1;
+    struct nvmtl_anv_surface_vram_req q = { lay ? 2u : 1u, surfaceID, plane, qflags, (uint64_t)alloc_need, 0, 0, -1,
+                                            0, 0, try_t4 ? cpp : 0u, try_t4 ? w : 0u, try_t4 ? h : 0u,
+                                            try_t4 ? lin_pitch : 0u, 0 };
+    if (lay && panv_vram_stage(g_dev, &q) != VK_SUCCESS) { q.version = 1; q.flags = create ? 1u : 0u; try_t4 = 0; alloc_need = orig_need; }
     VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                                     nvmtl_devnull_fd(O_RDONLY | O_CLOEXEC) };
     if (imp.fd < 0) { panv_vram_stage(g_dev, NULL); return -1; }
-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, need, (uint32_t)mt };
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, alloc_need, (uint32_t)mt };
     VkDeviceMemory m = VK_NULL_HANDLE;
     panv_vram_stage(g_dev, &q);
     VkResult vr = pvkAllocateMemory(g_dev, &mai, NULL, &m);
     panv_vram_stage(g_dev, NULL);
     if (vr != VK_SUCCESS) {
         close(imp.fd);
+        /* If Mesa/kernel fell back to linear while we asked for the larger Tile4 size, retry once at linear size */
+        if (try_t4 && q.err == ENOSPC && alloc_need > orig_need) { try_t4 = 0; goto retry_linear; }
         static unsigned n; if ((q.err != ENOENT && n++ < 8) || n % 1000 == 0)
             nvlog("item 7 (B580): surface %u %s refused (%d, errno %d) - private image + copies", surfaceID, create ? "VRAM backing" : "import", (int)vr, q.err);
         return -1;
     }
+    need = alloc_need;
     /* A Tile4 backing holds whole tiles (128 B x 32 rows, 4 KiB): pitch x align32(height) bytes, more than the caller's
        linear need = bytesPerRow x height whenever the height is not a multiple of 32 (720 -> 736 rows). Learned only from
        this import (SURFACE_VRAM2), so the memory is imported again at the tiled size, which the backing (size_out) holds.
@@ -3072,24 +3093,27 @@ int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, in
 {
     return nvmtl_vk_surface_vram_layout(surfaceID, plane, need, create, out, NULL);
 }
-/* lay: the caller reads tiled backings (it gets their layout); NULL: linear backings only (IntelXe.kext refuses a tiled one) */
-int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay)
+int nvmtl_vk_surface_vram_layout_ex(uint32_t surfaceID, uint32_t plane, size_t need, int create, int want_tile4,
+                                    uint32_t w, uint32_t h, uint32_t cpp, uint32_t lin_pitch,
+                                    nvk_buffer *out, nvmtl_vram_layout *lay)
 {
     memset(out, 0, sizeof *out);
     if (lay) memset(lay, 0, sizeof *lay);
     if (!nvmtl_vk_surface_share_on() || !need) return -1;
-    /* B580 level 2 allows WindowServer to create the same shared off-screen backing as other GPU writers. Captures
-       then import it instead of copying through CPU pages. Existing framebuffer/scan-out allocations are refused
-       by NMX_SV_OTHER_BACKING and keep their private-image path. No diagnostic file is needed; the existing
-       surface-share prerequisites and debug.intelxe.surfvram gate above still apply. */
-    if (!pnvk_stage_import) return nvmtl_vk_anv_vram() ? nvmtl_vk_surface_vram_anv(surfaceID, plane, need, create, out, lay) : -1;
+    if (!pnvk_stage_import) return nvmtl_vk_anv_vram()
+        ? nvmtl_vk_surface_vram_anv(surfaceID, plane, need, create, want_tile4, w, h, cpp, lin_pitch, out, lay) : -1;
     return nvmtl_vk_surface_vram(surfaceID, plane, need, out);
+}
+/* lay: the caller reads tiled backings (it gets their layout); NULL: linear backings only (IntelXe.kext refuses a tiled one) */
+int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay)
+{
+    return nvmtl_vk_surface_vram_layout_ex(surfaceID, plane, need, create, 0, 0, 0, 0, 0, out, lay);
 }
 int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out)
 {
     memset(out, 0, sizeof *out);
     if (!nvmtl_vk_surface_share_on() || !need) return -1;
-    if (!pnvk_stage_import) return nvmtl_vk_anv_vram() ? nvmtl_vk_surface_vram_anv(surfaceID, plane, need, 1, out, NULL) : -1;
+    if (!pnvk_stage_import) return nvmtl_vk_anv_vram() ? nvmtl_vk_surface_vram_anv(surfaceID, plane, need, 1, 0, 0, 0, 0, 0, out, NULL) : -1;
     uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
     int mt = memtype(all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) return -1;
@@ -12053,7 +12077,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
        that made it in is kept on the image so a view of an unlisted format stays refused. */
     uint32_t vmask = 0;
     const VkFormat *vtbl = NULL;
-    const uint32_t vtbln = (a8 || tiled) ? 0 : nvmtl_vk_view_group(bpp, &vtbl);
+    const uint32_t vtbln = a8 ? 0 : nvmtl_vk_view_group(bpp, &vtbl);
     VkFormat vlist[32];
     uint32_t nlist = 0;
     VkImageFormatListCreateInfo fl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, ici.pNext, 0, vlist };
@@ -12063,7 +12087,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
         for (uint32_t i = 0; i < vtbln && nlist < (uint32_t)(sizeof vlist / sizeof *vlist); i++) {
             VkFormatProperties pp; memset(&pp, 0, sizeof pp);
             if (gfp) gfp(g_pdev, vtbl[i], &pp);
-            if ((pp.linearTilingFeatures & need) != need) continue;
+            const VkFormatFeatureFlags pf = tiled ? pp.optimalTilingFeatures : pp.linearTilingFeatures;
+            if ((pf & need) != need) continue;
             if ((uint32_t)vtbl[i] == vkfmt) self_listed = 1;
             vlist[nlist++] = vtbl[i];
             vmask |= 1u << i;
@@ -12072,8 +12097,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
            group cannot describe it, so fall through to a single-format image rather than build a
            list the driver will reject. */
         if (!self_listed || nlist < 2) {
-            if (nlist) nvlog("buffer texture: VkFormat %u stays single-format - only %u of its %u same-size format(s) are supported LINEAR for usage 0x%x%s",
-                             vkfmt, nlist, vtbln, (unsigned)ici.usage, self_listed ? "" : " and its own format is not among them");
+            if (nlist) nvlog("buffer texture: VkFormat %u stays single-format - only %u of its %u same-size format(s) are supported %s for usage 0x%x%s",
+                             vkfmt, nlist, vtbln, tiled ? "Tile4" : "LINEAR", (unsigned)ici.usage, self_listed ? "" : " and its own format is not among them");
             vmask = 0; nlist = 0;
         }
     }
@@ -12082,8 +12107,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
             pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties2");
         VkImageFormatListCreateInfo qfl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, nlist, vlist };
         VkPhysicalDeviceImageDrmFormatModifierInfoEXT qmi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &qfl,
-            0 , VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
-        VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, g_linmod ? (void *)&qmi : (void *)&qfl,
+            drmmod ? modifier : 0, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+        VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, drmmod ? (void *)&qmi : (void *)&qfl,
             ici.format, ici.imageType, ici.tiling, ici.usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
         VkImageFormatProperties2 qo; memset(&qo, 0, sizeof qo); qo.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
         VkResult qr = gif ? gif(g_pdev, &qi, &qo) : VK_ERROR_EXTENSION_NOT_PRESENT;

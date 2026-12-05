@@ -52,7 +52,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   nvk_buffer _vramBuf; BOOL _vramOn; BOOL _svDemoted;   /* rb7f/g: the kernel demoted its VRAM-shared surface (copy-out + marks for CPU-lock waits) */
-  size_t _vramRow; uint8_t _vramTiled, _vramA8, _vramStex;   /* nvmtl_svpark: exact backing/image key for parking on -dealloc */
+  size_t _vramRow; uint8_t _vramTiled, _vramWritable, _vramA8, _vramStex;   /* nvmtl_svpark: exact backing/image key for parking on -dealloc */
   uint8_t _privParkable, _privA8, _privStex, _privSamples, _privAspect; /* nvmtl_privpark: color/MSAA/depth recycle key */
   BOOL _p4;   /* gpuperf phase 4: the latest folded frame of this composite skipped its readback (logging only: publication uses the part's own record) */
   BOOL _stex;
