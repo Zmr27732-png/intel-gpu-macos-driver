@@ -180,6 +180,7 @@ static void migQueueInit();
 //   2 = live runtime opt-in for WindowServer and apps when NVMTL_IGPU_CCS is unset
 int gSysFlatCcs = 1;
 int gSysFlatCcsAsync = 1;   // debug.intelxe.sys_flat_ccs_async: 1 = async multi-slot (default), 0 = sync single-slot
+int gVcsFlushCcs = 7;       // debug.intelxe.vcs_flush_ccs (lnl): bit0=VCS/VECS MI_FLUSH_DW_CCS, bit1=BCS MI_FLUSH_DW_CCS, bit2=VCS video cache inval
 int gWsHighPrio = 1;        // debug.intelxe.ws_high_prio: 1 = promote WindowServer exec queues to GuC HIGH priority + low-latency
 int gSysPool = 1;           // debug.intelxe.sys_pool: 1 = LNL wired pre-DMA-mapped system BO pool with movnti zeroing (default), 0 = off
 static bool gSysCcsOk;
@@ -3820,16 +3821,22 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 		dw[n++] = 0;
 		dw[n++] = seq;
 	} else {
+		uint32_t ccsFlush = extraFlush;
+		if (gHasFlatCcs && gXePlat && !xePlatformHasVram(gXePlat) && gVcsFlushCcs) {
+			if (q->eng->gt != 0 && (gVcsFlushCcs & 1)) ccsFlush |= kXeMiFlushDwCcs;
+			if (q->eng->drmClass == 1 && (gVcsFlushCcs & 2)) ccsFlush |= kXeMiFlushDwCcs;
+			if (q->eng->drmClass == 2 && (gVcsFlushCcs & 4)) ccsFlush |= (1u << 7);   // MI_FLUSH_DW_VIDEO_PIPELINE_CACHE_INVALIDATE
+		}
 		if (postG) {
 			post();   // the post-stub flushes first (xeDsPostStub)
 		} else if (hasUf) {
-			dw[n++] = MI_INSTR(0x26) | 2;          // emit_flush_dw: MI_FLUSH_DW | MI_FLUSH_IMM_DW
+			dw[n++] = MI_INSTR(0x26) | 2 | ccsFlush;   // emit_flush_dw: MI_FLUSH_DW | MI_FLUSH_IMM_DW
 			dw[n++] = 0;
 			dw[n++] = 0;
 			dw[n++] = 0;
 			ufence();
 		}
-		dw[n++] = MI_INSTR(0x26) | 1u << 14 | 2 | extraFlush;  // MI_FLUSH_DW, OP_STOREDW, IMM_DW (+ MI_FLUSH_DW_CCS)
+		dw[n++] = MI_INSTR(0x26) | 1u << 14 | 2 | ccsFlush;  // MI_FLUSH_DW, OP_STOREDW, IMM_DW (+ MI_FLUSH_DW_CCS)
 		dw[n++] = seqAddr | 1u << 2;
 		dw[n++] = 0;
 		dw[n++] = seq;

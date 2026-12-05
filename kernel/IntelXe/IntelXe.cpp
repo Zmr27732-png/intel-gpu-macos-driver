@@ -357,7 +357,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, g2h, CTLTYPE_STRING | CTLFLAG_RD, nullptr,
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, statsHandler, "A", "interrupt, scheduler and TLB counters");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dispcheck, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, dispCheckHandler, "A",
 	"display buffers read back by CPU, copy engine (raw, decompressed) and CPU after an L2 flush (root)");
-extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSysFlatCcs, gSysFlatCcsAsync, gWsHighPrio, gSysPool;
+extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSysFlatCcs, gSysFlatCcsAsync, gVcsFlushCcs, gWsHighPrio, gSysPool;
 uint64_t xeSysPoolDrain();
 int xeSysPoolStats(char *out, size_t len);
 static int sysPoolHandler SYSCTL_HANDLER_ARGS {
@@ -378,6 +378,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram, CTLFLAG_RW, &gSurfVram, 0, "VRAM-
 SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram_mb, CTLFLAG_RW, &gSurfVramMb, 0, "VRAM all shared IOSurface backings together may take, MB");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs, CTLFLAG_RW, &gSysFlatCcs, 0, "lnl M4 system-memory flat CCS: 0 off, 1 kernel ready (NVMTL_IGPU_CCS=1), 2 runtime on for all apps");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs_async, CTLFLAG_RW, &gSysFlatCcsAsync, 0, "lnl M4: 1 = async multi-slot sysCcsClear (default), 0 = synchronous single-slot");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_flush_ccs, CTLFLAG_RW, &gVcsFlushCcs, 0, "lnl: MI_FLUSH_DW flags on integrated flat-CCS (bit0=media CCS, bit1=BCS CCS, bit2=VCS video cache inval)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ws_high_prio, CTLFLAG_RW, &gWsHighPrio, 0, "1 = promote WindowServer exec queues to GuC HIGH priority + low-latency (default), 0 = normal");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, sys_pool, CTLTYPE_INT | CTLFLAG_RW, &gSysPool, 0, sysPoolHandler, "I", "lnl: 1 = wired pre-DMA-mapped system BO pool with movnti zeroing (default), 0 = off and drain");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, surfvram_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, surfVramHandler, "A", "VRAM-shared IOSurfaces");
@@ -830,7 +831,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		&sysctl__debug_intelxe_range_inval, &sysctl__debug_intelxe_ctx_policies, &sysctl__debug_intelxe_rc_yield, &sysctl__debug_intelxe_lrc_vram, &sysctl__debug_intelxe_usm,
 		&sysctl__debug_intelxe_job_timeout_ms, &sysctl__debug_intelxe_video, &sysctl__debug_intelxe_media_slpc, &sysctl__debug_intelxe_vcs_single,
 		&sysctl__debug_intelxe_nonpriv, &sysctl__debug_intelxe_direct_idle_us,
-		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_sys_pool, &sysctl__debug_intelxe_display_irqs,
+		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_vcs_flush_ccs, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_sys_pool, &sysctl__debug_intelxe_display_irqs,
 		&sysctl__debug_intelxe_freq, &sysctl__debug_intelxe_freq_manual, &sysctl__debug_intelxe_slpc_min,
 		&sysctl__debug_intelxe_slpc_max, &sysctl__debug_intelxe_slpc_ignore_eff, &sysctl__debug_intelxe_slpc_strategy,
 		&sysctl__debug_intelxe_slpc_profile, &sysctl__debug_intelxe_gucrc, &sysctl__debug_intelxe_rc6,
@@ -1116,6 +1117,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_mb);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs_async);
+	sysctl_register_oid(&sysctl__debug_intelxe_vcs_flush_ccs);
 	sysctl_register_oid(&sysctl__debug_intelxe_ws_high_prio);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_pool);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_stats);
@@ -1258,6 +1260,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_pool);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ws_high_prio);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vcs_flush_ccs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_flat_ccs_async);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_flat_ccs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_mb);
@@ -3691,6 +3694,17 @@ int IntelXe::mediaGucLoad() {
 	}
 	wr(M + 0xc50c, rd(M + 0xc50c) | 1u << 1);    // GUC_INTR_CHICKEN DISABLE_SIGNALING_ENGINES (Wa_16028005424)
 	wr(M + 0x4148, rd(M + 0x4148) & ~0xfu);      // STATELESS_COMPRESSION_CTRL format 0 (tuning, media >= 13.01)
+	if (gXePlat && gXePlat->mediaVerx100 >= 2000) {
+		// xe_tuning.c media 20.00 (Xe2_LPM / LNL): L3/CCS cache tunings and L3 RW flush-all enable so VCS0
+		// end-of-batch flushes push dirty L3 lines out before primary-GT BCS0 copies the decoded frame.
+		wr(M + 0xb658, (rd(M + 0xb658) & ~0x3ffu) | 0x7fu);             // XE2LPM_L3SQCREG5 L3 PWM timer
+		wr(M + 0x82a8, (rd(M + 0x82a8) & ~(1u << 18)) | 1u << 23);      // XE2LPM_CCCHKNREG1 compression overfetch
+		wr(M + 0xb608, rd(M + 0xb608) | 1u << 28);                      // XE2LPM_L3SQCREG3 COMPPWOVERFETCHEN
+		wr(M + 0xb604, rd(M + 0xb604) | 1u << 20);                      // XE2LPM_L3SQCREG2 COMPMEMRD256BOVRFETCHEN
+		const uint32_t lbcf0 = rd(M + 0xb654);
+		wr(M + 0xb654, lbcf0 | 1u << 17);                               // XE2LPM_SCRATCH3_LBCF RWFLUSHALLEN
+		say("media L3 tuning (20.00): SCRATCH3_LBCF 0x%08x -> 0x%08x\n", lbcf0, rd(M + 0xb654));
+	}
 	mediaEngineWake(false);
 	forcewake(false, M);
 
