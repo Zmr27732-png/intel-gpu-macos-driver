@@ -1617,6 +1617,59 @@ static size_t nvmtl_sv_min_bytes(void)
     }
     return (size_t)cached;
 }
+static int nvmtl_is_ws_igpu(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        (void)nvmtl_vk_init();
+        const char *me = getprogname();
+        cached = (me && !strcmp(me, "WindowServer") && nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_is_integrated()) ? 1 : 0;
+    }
+    return cached;
+}
+/* Negative cache for WindowServer full-screen composites rejected by kernel surfvram_wsfull=1 (ENOENT).
+   Avoids 120/s wasted open("/dev/null") + anv_AllocateMemory + SURFACE_VRAM2 ioctls while still retrying
+   every 2 s in case a client surface with the same sid gets adopted later. Intel iGPU WindowServer only. */
+#define NVMTL_SVNEG_SLOTS 16
+#define NVMTL_SVNEG_TTL_NS 2000000000ull
+typedef struct { uint32_t sid; uintptr_t surf; size_t bytes; uint64_t ts; } nvmtl_svneg_ent;
+static os_unfair_lock g_svneg_lock = OS_UNFAIR_LOCK_INIT;
+static nvmtl_svneg_ent g_svneg[NVMTL_SVNEG_SLOTS];
+static uint32_t g_svneg_next = 0;
+static int nvmtl_svneg_hit(uint32_t sid, IOSurfaceRef surf, size_t bytes)
+{
+    if (!nvmtl_is_ws_igpu() || !sid || bytes < (4u << 20)) return 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uintptr_t sp = (uintptr_t)surf;
+    int hit = 0;
+    os_unfair_lock_lock(&g_svneg_lock);
+    for (int i = 0; i < NVMTL_SVNEG_SLOTS; i++) {
+        if (g_svneg[i].sid == sid && g_svneg[i].surf == sp && g_svneg[i].bytes == bytes) {
+            if (now - g_svneg[i].ts < NVMTL_SVNEG_TTL_NS) hit = 1;
+            else g_svneg[i].sid = 0;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_svneg_lock);
+    return hit;
+}
+static void nvmtl_svneg_put(uint32_t sid, IOSurfaceRef surf, size_t bytes)
+{
+    if (!nvmtl_is_ws_igpu() || !sid || bytes < (4u << 20)) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uintptr_t sp = (uintptr_t)surf;
+    os_unfair_lock_lock(&g_svneg_lock);
+    for (int i = 0; i < NVMTL_SVNEG_SLOTS; i++) {
+        if (g_svneg[i].sid == sid && g_svneg[i].surf == sp) {
+            g_svneg[i].bytes = bytes; g_svneg[i].ts = now;
+            os_unfair_lock_unlock(&g_svneg_lock);
+            return;
+        }
+    }
+    const uint32_t slot = g_svneg_next++ & (NVMTL_SVNEG_SLOTS - 1);
+    g_svneg[slot] = (nvmtl_svneg_ent){ sid, sp, bytes, now };
+    os_unfair_lock_unlock(&g_svneg_lock);
+}
 static uint64_t nvmtl_privpark_idle_ns(void)
 {
     static uint64_t idle_ns = 0;
@@ -1630,9 +1683,7 @@ static uint64_t nvmtl_privpark_idle_ns(void)
         } else {
             /* Keep WindowServer's Liquid Glass / Dock menu intermediates warm for 45s on Intel unified memory
                (still bounded by 128 slots / 512 MiB LRU). Normal apps and discrete GPUs stay at 4s. */
-            const char *me = getprogname();
-            const int ws_igpu = (me && !strcmp(me, "WindowServer") && nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_is_integrated());
-            idle_ns = ws_igpu ? 45000000000ull : NVMTL_PRIVPARK_IDLE_NS;
+            idle_ns = nvmtl_is_ws_igpu() ? 45000000000ull : NVMTL_PRIVPARK_IDLE_NS;
         }
         nvlog("privpark: idle TTL = %llu s (NVMTL_PRIVPARK_IDLE_S=%s)",
               (unsigned long long)(idle_ns / 1000000000ull), e ? e : "default");
@@ -1830,7 +1881,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 return 0;
             }
             nvmtl_vram_layout lay;
-            if (!nvmtl_vk_surface_vram_layout(sid, 0, row * h, writer, &vb, &lay)) {
+            const size_t sv_bytes = row * h;
+            const int sv_neg = writer && nvmtl_svneg_hit(sid, surf, sv_bytes);
+            if (!sv_neg && !nvmtl_vk_surface_vram_layout(sid, 0, sv_bytes, writer, &vb, &lay)) {
                 // A Tile4 backing (a Vulkan swapchain image, SURFACE_VRAM2) is read through a Tile4 image of exactly its
                 // size and texel size; any other wrapper of it (another size, a view of another texel size, a writer)
                 // keeps the private image and copies, whose CPU-lock page-off the kernel detiles.
@@ -1855,6 +1908,8 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                     return 0;
                 }
                 nvmtl_vk_buffer_destroy(&vb);
+            } else if (!sv_neg && writer) {
+                nvmtl_svneg_put(sid, surf, sv_bytes);
             }
         }
     }
