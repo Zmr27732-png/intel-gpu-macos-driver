@@ -25,6 +25,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IODisplay.h>
 #include <kern/thread_call.h>
 #include <stdarg.h>
 #include <sys/sysctl.h>
@@ -34,6 +35,7 @@
 #include "IntelXeEdid.h"
 #include "IntelXeDisplayPlan.h"
 #include "IntelXeCursorPlan.h"
+#include "IntelXeBacklight.h"
 #include "../IntelXe/uapi/intelxe_bootargs.h"   // the boot-arg names before the rename, for one release
 #include "../IntelXe/uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXe.kext and the host test)
 
@@ -464,6 +466,38 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	void coreSaveRestore(bool restore);
 	void rewritePtes();
 	bool powerRegister(bool on);
+	// eDP AUX backlight (Lunar Lake Display 20.00 / Intel HDR TCON nits & VESA AUX fallback, IntelXeBacklight.h).
+	// Discrete BMG leaves fBl.mode == kModeNone. Off via boot-arg -intelxefb_nobl.
+	xebl::Plan fBl = {};
+	uint32_t fBlUi = xebl::kUiMax, fBlLin = xebl::kLinMax;
+	uint16_t fBlHw = 0;
+	uint32_t fBlSets = 0, fBlErrors = 0, fBlRestores = 0;
+	uint8_t fBlCap0 = 0, fBlCap1 = 0, fBlCap2 = 0, fBlCtrl = 0;
+	bool fBlAllowed = true, fBlBound = false;
+	struct BlCall { char key[24]; uint32_t val; };
+	BlCall fBlHist[8] = {};
+	uint32_t fBlHistN = 0;
+	IODisplayParameterHandler *fBlHandler = nullptr;
+	bool blWriteHwLocked(uint16_t hw, bool ensureEnable);
+	void blInit();
+	void blAttachHandler();
+	void blDetachHandler();
+	void blRestoreLocked(const char *why);
+public:
+	bool blReady() const { return fBl.mode != xebl::kModeNone && fBlAllowed; }
+	uint32_t blUiLevel() const { return fBlUi; }
+	uint32_t blLinearLevel() const { return fBlLin; }
+	void blNoteDisplayBound() { fBlBound = true; }
+	void blNoteCall(const char *k, uint32_t v) {
+		BlCall &e = fBlHist[fBlHistN++ & 7u];
+		strlcpy(e.key, k ? k : "?", sizeof e.key);
+		e.val = v;
+	}
+	bool blSetUiLevel(uint32_t ui);
+	bool blSetLinearLevel(uint32_t lin);
+	void blSyncDisplay() { if (fBlHandler) fBlHandler->doUpdate(); }
+	int blInfo(char *buf, size_t len);
+private:
 	int fSlotsOwned = 0, fCurOwned = 0;   // ggttReserve's answers for the slot window and the cursor window
 	// Boot guard (replaces the LaunchDaemon's marker file /var/db/intelxefb.attempt): NVRAM intelxe-guard holds the stage this
 	// boot reached and has not proven yet ("fb<n>" framebuffer only, "accel" once NMXAccel armed the display pipe). It
@@ -836,6 +870,10 @@ private:
 		fBlanked = off;
 		cursorRefresh();   // hidden while asleep
 		if (!off && fGammaOn) loadGammaLocked();   // the table must still be there after the display wakes
+		if (blReady()) {
+			if (off) (void)blWriteHwLocked(0, false);
+			else blRestoreLocked("wake");
+		}
 		dispUnlock();
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
@@ -1268,6 +1306,7 @@ public:
 		fVrrModeExt = ext; fVrrModeWants = ext != 0;
 		applyVrrLocked("display mode");
 		publishTiming();
+	blAttachHandler();
 		dispUnlock();
 		const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
 		FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
@@ -1727,6 +1766,279 @@ public:
 
 OSDefineMetaClassAndStructors(IntelXeFramebuffer, IOFramebuffer)
 
+// macOS IODisplayParameterHandler for Lunar Lake eDP AUX OLED/LCD brightness (System Settings, Control Center, F1/F2).
+// Wraps IOFramebuffer's default IOFramebufferParameterHandler on IntelXeFramebuffer's "IODisplayParameters" property
+// (preserving rgsc/ggsc/bgsc/vblm) so IODisplay::start() binds it automatically without ACPI PNLF or AppleBacklight.
+class IntelXeBacklightHandler : public IODisplayParameterHandler {
+	OSDeclareDefaultStructors(IntelXeBacklightHandler)
+	IntelXeFramebuffer *fFB = nullptr;
+	IODisplayParameterHandler *fOrig = nullptr;
+	IODisplay *fDisplay = nullptr;
+public:
+	bool initWithFB(IntelXeFramebuffer *fb, IODisplayParameterHandler *orig) {
+		if (!IODisplayParameterHandler::init()) return false;
+		fFB = fb;
+		if (orig) { orig->retain(); fOrig = orig; }
+		return true;
+	}
+	IODisplayParameterHandler *origHandler() const { return fOrig; }
+	void detachFB() { fFB = nullptr; fDisplay = nullptr; OSSafeReleaseNULL(fOrig); }
+	void free() override { OSSafeReleaseNULL(fOrig); IODisplayParameterHandler::free(); }
+	// Expose "brightness" [0..1024] + "linear-brightness" [0..65536] + "usable-linear-brightness" [0..65536].
+	// CoreDisplay on macOS 26 requires linear-brightness for built-in panels (kIOConnectionBuiltIn) and uses
+	// 16.16 fixed-point [0..65536]. Never expose *-probe or let usable-linear-brightness clobber hardware brightness.
+	void writeBlKeysMutable(OSDictionary *dict) {
+		const SInt32 uiMax  = (SInt32)xebl::kUiMax;
+		const SInt32 linMax = (SInt32)xebl::kLinMax;
+		const SInt32 curUi  = (SInt32)fFB->blUiLevel();
+		const SInt32 curLin = (SInt32)fFB->blLinearLevel();
+		IODisplay::addParameter(dict, gIODisplayBrightnessKey, 0, uiMax);
+		IODisplay::setParameter(dict, gIODisplayBrightnessKey, curUi);
+		IODisplay::addParameter(dict, gIODisplayLinearBrightnessKey, 0, linMax);
+		IODisplay::setParameter(dict, gIODisplayLinearBrightnessKey, curLin);
+		IODisplay::addParameter(dict, gIODisplayUsableLinearBrightnessKey, 0, linMax);
+		IODisplay::setParameter(dict, gIODisplayUsableLinearBrightnessKey, linMax);
+	}
+	bool publishParams(IODisplay *display) {
+		if (!display || !fFB || !fFB->blReady()) return false;
+		OSObject *cur = display->copyProperty(gIODisplayParametersKey);
+		OSDictionary *oldDict = OSDynamicCast(OSDictionary, cur);
+		OSDictionary *newDict = oldDict ? OSDynamicCast(OSDictionary, oldDict->copyCollection())
+		                                : OSDictionary::withCapacity(8);
+		OSSafeReleaseNULL(cur);
+		if (!newDict) return false;
+		writeBlKeysMutable(newDict);
+		display->setProperty(gIODisplayParametersKey, newDict);
+		newDict->release();
+		return true;
+	}
+	bool setDisplay(IODisplay *display) override {
+		if (!display) return false;
+		bool origOk = fOrig ? fOrig->setDisplay(display) : false;
+		if (!fFB || !fFB->blReady()) return origOk;
+		if (!publishParams(display)) return origOk;
+		fDisplay = display;
+		fFB->blNoteDisplayBound();
+		FBLOG("backlight: bound to %s, ui=%u/%u linear=%u/%u",
+		      display->getMetaClass()->getClassName(), fFB->blUiLevel(), xebl::kUiMax,
+		      fFB->blLinearLevel(), xebl::kUiMax);
+		return true;
+	}
+	bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) override {
+		if (!paramName) return false;
+		if (fFB && fFB->blReady()) {
+			fFB->blNoteCall(paramName->getCStringNoCopy(), (uint32_t)value);
+			bool handled = false;
+			if (paramName == gIODisplayBrightnessKey) {
+				if (!fFB->blSetUiLevel(value)) return false;
+				handled = true;
+			} else if (paramName == gIODisplayLinearBrightnessKey) {
+				if (!fFB->blSetLinearLevel(value)) return false;
+				handled = true;
+			} else if (paramName == gIODisplayUsableLinearBrightnessKey) {
+				return true;   // ceiling query/update: never overwrite actual brightness
+			} else if (paramName == gIODisplayParametersCommitKey) {
+				if (fOrig) (void)fOrig->doIntegerSet(params, paramName, value);
+				return true;
+			}
+			if (handled) {
+				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) {
+					writeBlKeysMutable(params);
+				} else if (fDisplay) {
+					(void)publishParams(fDisplay);
+				}
+				return true;
+			}
+		}
+		return fOrig ? fOrig->doIntegerSet(params, paramName, value) : false;
+	}
+	bool doDataSet(const OSSymbol *paramName, OSData *value) override {
+		return fOrig ? fOrig->doDataSet(paramName, value) : false;
+	}
+	bool doUpdate(void) override {
+		bool origOk = fOrig ? fOrig->doUpdate() : false;
+		if (!fFB || !fFB->blReady()) return origOk;
+		if (fDisplay) (void)publishParams(fDisplay);
+		return true;
+	}
+};
+OSDefineMetaClassAndStructors(IntelXeBacklightHandler, IODisplayParameterHandler)
+
+bool IntelXeFramebuffer::blWriteHwLocked(uint16_t hw, bool ensureEnable)
+{
+	if (!blReady() || !fAux) return false;
+	if (fBl.mode == xebl::kModeIntelHdrNits) {
+		if (ensureEnable) {
+			uint8_t ctrl = fBlCtrl;
+			if (dpcd(xebl::kDpcdIntelHdrCtrl, &ctrl, 1, false) == 0) fBlCtrl = ctrl;
+			if (!(fBlCtrl & xebl::kIntelCtrlAuxEnable)) {
+				uint8_t en = (uint8_t)(fBlCtrl | xebl::kIntelCtrlAuxEnable);
+				if (dpcd(xebl::kDpcdIntelHdrCtrl, &en, 1, true) != 0) { fBlErrors++; return false; }
+				fBlCtrl = en;
+			}
+		}
+		uint8_t buf[2];
+		const uint32_t n = xebl::encodePayload(fBl, hw, buf);
+		if (!n || dpcd(xebl::kDpcdIntelNitsLsb, buf, n, true) != 0) { fBlErrors++; return false; }
+		return true;
+	}
+	if (fBl.mode == xebl::kModeVesaAux) {
+		if (ensureEnable) {
+			uint8_t mode = 0;
+			if (dpcd(xebl::kDpcdEdpBlModeSet, &mode, 1, false) == 0) {
+				if ((mode & xebl::kEdpBlModeMask) != xebl::kEdpBlModeDpcd) {
+					mode = (uint8_t)((mode & ~xebl::kEdpBlModeMask) | xebl::kEdpBlModeDpcd);
+					(void)dpcd(xebl::kDpcdEdpBlModeSet, &mode, 1, true);
+				}
+			}
+			uint8_t dc = 0;
+			if (dpcd(xebl::kDpcdEdpDispCtrl, &dc, 1, false) == 0 && !(dc & xebl::kEdpDispCtrlBlEnable)) {
+				dc |= xebl::kEdpDispCtrlBlEnable;
+				(void)dpcd(xebl::kDpcdEdpDispCtrl, &dc, 1, true);
+			}
+		}
+		uint8_t buf[2];
+		const uint32_t n = xebl::encodePayload(fBl, hw, buf);
+		if (!n || dpcd(xebl::kDpcdEdpBlMsb, buf, n, true) != 0) { fBlErrors++; return false; }
+		return true;
+	}
+	return false;
+}
+
+void IntelXeFramebuffer::blInit()
+{
+	fBl = {};
+	char dummy[8];
+	if (intelxeBootArg("IntelXeFB", "-intelxefb_nobl", dummy, sizeof dummy)) {
+		fBlAllowed = false;
+		FBLOG("backlight: off by boot-arg (-intelxefb_nobl)");
+		return;
+	}
+	if (!fIsLnl || !fAux) return;
+	xebl::ProbeInput in = {};
+	in.isLnl = fIsLnl;
+	in.hasAux = fAux != 0;
+	uint8_t hdr[5] = {}, nits[2] = {}, edp[2] = {}, vesa[3] = {};
+	if (dpcd(xebl::kDpcdIntelHdrCap0, hdr, 5, false) == 0) {
+		fBlCap0 = in.intelCap0 = hdr[0];
+		fBlCap1 = in.intelCap1 = hdr[1];
+		fBlCap2 = in.intelCap2 = hdr[2];
+		fBlCtrl = in.intelCtrl = hdr[4];
+	}
+	if (dpcd(xebl::kDpcdIntelNitsLsb, nits, 2, false) == 0)
+		in.intelBootNits = (uint16_t)((uint32_t)nits[0] | ((uint32_t)nits[1] << 8));
+	if (dpcd(xebl::kDpcdEdpCap1, edp, 2, false) == 0) {
+		in.edpCap1 = edp[0];
+		in.edpBlCap = edp[1];
+	}
+	if (dpcd(xebl::kDpcdEdpBlMsb, vesa, 3, false) == 0) {
+		in.vesaBootRaw = (uint16_t)(((uint32_t)vesa[0] << 8) | (uint32_t)vesa[1]);
+		in.edpPwmBits = vesa[2];
+	}
+	(void)xebl::parseDisplayIdLuminance(fEdid, fEdidLen, &in.edidMinNits, &in.edidMaxNits);
+	fBl = xebl::computePlan(in);
+	if (fBl.mode == xebl::kModeNone) {
+		FBLOG("backlight: no supported eDP AUX backlight (hdr cap1=0x%02x ctrl=0x%02x, edp cap1=0x%02x blcap=0x%02x)",
+		      in.intelCap1, in.intelCtrl, in.edpCap1, in.edpBlCap);
+		return;
+	}
+	fBlHw  = fBl.hwCur;
+	fBlUi  = xebl::hwToUi(fBl, fBlHw);
+	fBlLin = xebl::hwToLinear(fBl, fBlHw);
+	FBLOG("backlight: %s ready, hw %u..%u (boot %u, edid %u..%u), ui %u/%u (hdr cap1=0x%02x ctrl=0x%02x)",
+	      xebl::modeName(fBl.mode), fBl.hwMin, fBl.hwMax, fBlHw, in.edidMinNits, in.edidMaxNits,
+	      fBlUi, xebl::kUiMax, fBlCap1, fBlCtrl);
+}
+
+void IntelXeFramebuffer::blAttachHandler()
+{
+	if (!blReady() || fBlHandler) return;
+	IODisplayParameterHandler *orig = OSDynamicCast(IODisplayParameterHandler, getProperty(gIODisplayParametersKey));
+	auto *h = new IntelXeBacklightHandler;
+	if (!h) return;
+	if (!h->initWithFB(this, orig)) { h->release(); return; }
+	h->setProperty(kIOMatchCategoryKey, "IODisplayParameters");
+	if (!h->attach(this)) { h->release(); return; }
+	if (!h->start(this)) { h->detach(this); h->release(); return; }
+	fBlHandler = h;
+	setProperty(gIODisplayParametersKey, h);
+	h->registerService();
+	FBLOG("backlight: installed IODisplayParameters handler (wrapping %s)",
+	      orig ? orig->getMetaClass()->getClassName() : "none");
+}
+
+void IntelXeFramebuffer::blDetachHandler()
+{
+	if (!fBlHandler) return;
+	auto *h = static_cast<IntelXeBacklightHandler *>(fBlHandler);
+	fBlHandler = nullptr;
+	if (IODisplayParameterHandler *orig = h->origHandler()) setProperty(gIODisplayParametersKey, orig);
+	else removeProperty(gIODisplayParametersKey);
+	h->detachFB();
+	h->terminate();
+	h->detach(this);
+	h->release();
+}
+
+void IntelXeFramebuffer::blRestoreLocked(const char *why)
+{
+	if (!blReady()) return;
+	if (blWriteHwLocked(fBlHw, true)) fBlRestores++;
+	else FBLOG("backlight: restore failed on %s (hw=%u)", why, fBlHw);
+}
+
+bool IntelXeFramebuffer::blSetUiLevel(uint32_t ui)
+{
+	if (!blReady()) return false;
+	if (ui > xebl::kUiMax) ui = xebl::kUiMax;
+	const uint16_t hw = xebl::uiToHw(fBl, ui);
+	bool ok = true;
+	dispLock();
+	fBlUi = ui;
+	fBlHw = hw;
+	fBlLin = xebl::hwToLinear(fBl, hw);
+	if (!fBlanked) ok = blWriteHwLocked(hw, false);
+	if (ok) fBlSets++;
+	dispUnlock();
+	return ok;
+}
+
+bool IntelXeFramebuffer::blSetLinearLevel(uint32_t lin)
+{
+	if (!blReady()) return false;
+	if (lin > xebl::kLinMax) lin = xebl::kLinMax;
+	const uint16_t hw = xebl::linearToHw(fBl, lin);
+	bool ok = true;
+	dispLock();
+	fBlLin = lin;
+	fBlHw = hw;
+	fBlUi = xebl::hwToUi(fBl, hw);
+	if (!fBlanked) ok = blWriteHwLocked(hw, false);
+	if (ok) fBlSets++;
+	dispUnlock();
+	return ok;
+}
+
+int IntelXeFramebuffer::blInfo(char *buf, size_t len)
+{
+	int n = snprintf(buf, len,
+		"mode %s, allowed %d, bound %d, hw %u (%u..%u), ui %u/%u, linear %u/%u | "
+		"hdr cap0 0x%02x cap1 0x%02x cap2 0x%02x ctrl 0x%02x | sets %u, restores %u, errors %u | hist",
+		xebl::modeName(fBl.mode), fBlAllowed ? 1 : 0, fBlBound ? 1 : 0,
+		fBlHw, fBl.hwMin, fBl.hwMax, fBlUi, xebl::kUiMax, fBlLin, xebl::kLinMax,
+		fBlCap0, fBlCap1, fBlCap2, fBlCtrl, fBlSets, fBlRestores, fBlErrors);
+	if (n < 0) n = 0;
+	const uint32_t cnt = fBlHistN < 8u ? fBlHistN : 8u;
+	const uint32_t start = fBlHistN - cnt;
+	for (uint32_t i = 0; i < cnt && (size_t)n + 36 < len; i++) {
+		const BlCall &e = fBlHist[(start + i) & 7u];
+		const int m = snprintf(buf + n, len - (size_t)n, " %s=%u", e.key, e.val);
+		if (m > 0) n += m;
+	}
+	if ((size_t)n + 2 < len) { buf[n++] = '\n'; buf[n] = 0; }
+	return n;
+}
+
 // debug.intelxefb_thumb: a 320x180 XRGB downsample of what the pipe is scanning out, read through the framebuffer's own
 // CPU mapping, so the panel can be checked from a remote shell (screencapture shows WindowServer's view, not the panel).
 static IntelXeFramebuffer *gThumbFB;
@@ -1755,6 +2067,12 @@ static uint32_t gDpcdAddr = 0;
 static int intelxefb_dpcd SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dpcd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_dpcd, "I",
             "write: DPCD address to read (or 0x40000000|addr<<8|byte to write); read: the byte, -1 on AUX failure");
+static int intelxefb_bl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_bl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_bl, "I",
+            "eDP AUX backlight level (0..1024 perceptual; -intelxefb_nobl to disable)");
+static int intelxefb_blinfo SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_blinfo, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_blinfo, "A",
+            "eDP AUX backlight protocol, nits range, current level and counters");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_peek, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_peek, "IU",
             "write: MMIO offset to read; read: the register at that offset");
 
@@ -3534,6 +3852,7 @@ void IntelXeFramebuffer::resumeDisplay()
 		fCurWm = false; fCurCtl = ~0u;
 	}
 	applyVrrLocked("resume");
+	if (blReady() && !fBlanked) blRestoreLocked("resume");
 	fSysSuspended = false;
 	dispUnlock();
 	cursorPark(false);
@@ -3900,6 +4219,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fHpdImrLock = IOSimpleLockAlloc();
 	fFlipLock = IOSimpleLockAlloc();
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
+	blInit();
 	if (!IOFramebuffer::start(provider)) {
 		guardAbandon(); fGuardStage = 0;
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
@@ -3918,6 +4238,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	// nullmoth's NVRMTiming layout: tag, pixel clock, h visible/sync start/sync end/total, the same vertically, refresh
 	// in mHz, h and v sync positive. Sync polarity: TRANS_DDI_FUNC_CTL bits 16 (h) and 17 (v), Linux TRANS_DDI_PHSYNC/PVSYNC.
 	publishTiming();
+	blAttachHandler();
 	static const uint8_t kVga[4] = { 0x00, 0x00, 0x03, 0x00 };
 	if (OSData *cc = OSData::withBytes(kVga, sizeof kVga)) { fPCI->setProperty("class-code", cc); cc->release(); }
 	setProperty("IntelXeFBPipe", (unsigned long long)fPipe, 32);
@@ -3966,6 +4287,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_cropxy); sysctl_register_oid(&sysctl__debug_intelxefb_crop);
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
+	sysctl_register_oid(&sysctl__debug_intelxefb_bl); sysctl_register_oid(&sysctl__debug_intelxefb_blinfo);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -4008,6 +4330,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	pipeBStopSecond();
 	pipeBSurfaceFree();
 	if (fPipeBLock) { IOLockFree(fPipeBLock); fPipeBLock = nullptr; }
+	blDetachHandler();
 	if (fIrqOn || fIntelXe) irqRegister(false);   // fIntelXe stays for ggttRelease below
 	// no hotplug interrupt reaches hpdIrq after irqRegister(false) (IntelXe.kext: none in flight once unregistered)
 	if (fHpdCall) { thread_call_cancel(fHpdCall); while (!thread_call_free(fHpdCall)) { thread_call_cancel(fHpdCall); IOSleep(5); } fHpdCall = nullptr; }
@@ -4065,6 +4388,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_cropxy); sysctl_unregister_oid(&sysctl__debug_intelxefb_crop);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_bl); sysctl_unregister_oid(&sysctl__debug_intelxefb_blinfo);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -5675,4 +5999,27 @@ static int intelxefb_irq SYSCTL_HANDLER_ARGS
 	if (err || !req->newptr) return err;
 	if (v != 0 && v != 1) return EINVAL;
 	return gThumbFB->irqSet(v);
+}
+
+static int intelxefb_bl SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	if (!gThumbFB->blReady()) return ENOTSUP;
+	int v = (int)gThumbFB->blUiLevel();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (!rootOnly()) return EPERM;
+	if (v < 0 || v > (int)xebl::kUiMax) return EINVAL;
+	if (!gThumbFB->blSetUiLevel((uint32_t)v)) return EIO;
+	gThumbFB->blSyncDisplay();
+	return 0;
+}
+
+static int intelxefb_blinfo SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	char b[512];
+	int n = gThumbFB->blInfo(b, sizeof b);
+	if (n < 0) n = 0; if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
+	return SYSCTL_OUT(req, b, (size_t)n + 1);
 }
