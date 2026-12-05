@@ -353,7 +353,16 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, g2h, CTLTYPE_STRING | CTLFLAG_RD, nullptr,
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, statsHandler, "A", "interrupt, scheduler and TLB counters");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dispcheck, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, dispCheckHandler, "A",
 	"display buffers read back by CPU, copy engine (raw, decompressed) and CPU after an L2 flush (root)");
-extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSysFlatCcs, gSysFlatCcsAsync, gWsHighPrio;
+extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSysFlatCcs, gSysFlatCcsAsync, gWsHighPrio, gSysPool;
+uint64_t xeSysPoolDrain();
+int xeSysPoolStats(char *out, size_t len);
+static int sysPoolHandler SYSCTL_HANDLER_ARGS {
+	int v = gSysPool, err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	gSysPool = v ? 1 : 0;
+	if (!gSysPool) xeSysPoolDrain();
+	return 0;
+}
 int xeSurfVramStats(char *out, size_t len);
 int xeSurfVramList(char *out, size_t len);
 static int surfVramHandler SYSCTL_HANDLER_ARGS {
@@ -366,6 +375,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram_mb, CTLFLAG_RW, &gSurfVramMb, 0, "
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs, CTLFLAG_RW, &gSysFlatCcs, 0, "lnl M4 system-memory flat CCS: 0 off, 1 kernel ready (NVMTL_IGPU_CCS=1), 2 runtime on for all apps");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs_async, CTLFLAG_RW, &gSysFlatCcsAsync, 0, "lnl M4: 1 = async multi-slot sysCcsClear (default), 0 = synchronous single-slot");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ws_high_prio, CTLFLAG_RW, &gWsHighPrio, 0, "1 = promote WindowServer exec queues to GuC HIGH priority + low-latency (default), 0 = normal");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, sys_pool, CTLTYPE_INT | CTLFLAG_RW, &gSysPool, 0, sysPoolHandler, "I", "lnl: 1 = wired pre-DMA-mapped system BO pool with movnti zeroing (default), 0 = off and drain");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, surfvram_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, surfVramHandler, "A", "VRAM-shared IOSurfaces");
 // rb7q (xe_core.cpp gSVQ): the backings one by one and the boot's surfvram events; WindowServer full-screen creates
 static int surfVramListHandler SYSCTL_HANDLER_ARGS {
@@ -816,7 +826,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		&sysctl__debug_intelxe_range_inval, &sysctl__debug_intelxe_ctx_policies, &sysctl__debug_intelxe_rc_yield, &sysctl__debug_intelxe_lrc_vram, &sysctl__debug_intelxe_usm,
 		&sysctl__debug_intelxe_job_timeout_ms, &sysctl__debug_intelxe_video, &sysctl__debug_intelxe_media_slpc, &sysctl__debug_intelxe_vcs_single,
 		&sysctl__debug_intelxe_nonpriv, &sysctl__debug_intelxe_direct_idle_us,
-		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_display_irqs,
+		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_sys_pool, &sysctl__debug_intelxe_display_irqs,
 		&sysctl__debug_intelxe_freq, &sysctl__debug_intelxe_freq_manual, &sysctl__debug_intelxe_slpc_min,
 		&sysctl__debug_intelxe_slpc_max, &sysctl__debug_intelxe_slpc_ignore_eff, &sysctl__debug_intelxe_slpc_strategy,
 		&sysctl__debug_intelxe_slpc_profile, &sysctl__debug_intelxe_gucrc, &sysctl__debug_intelxe_rc6,
@@ -872,6 +882,8 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		}
 		const int fc = xeFlatCcsDiag(t + hn, 1024 - hn);
 		if (fc > 0) hn += (size_t)fc < 1024 - hn ? (size_t)fc : 1023 - hn;
+		const int sp = xeSysPoolStats(t + hn, 1024 - hn);
+		if (sp > 0) hn += (size_t)sp < 1024 - hn ? (size_t)sp : 1023 - hn;
 		dumpText(b, kLen, &n, "hw_diag", t, hn);
 	}
 	k = xePurgeStats(t, 1024);   // rb7r
@@ -941,6 +953,8 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "intelxe_sys_flat_ccs_async", &sfca, sizeof(sfca))) gSysFlatCcsAsync = sfca ? 1 : 0;
 	int wshp = 1;
 	if (intelxeBootArg("IntelXe", "intelxe_ws_high_prio", &wshp, sizeof(wshp))) gWsHighPrio = wshp ? 1 : 0;
+	int sp = 1;
+	if (intelxeBootArg("IntelXe", "intelxe_sys_pool", &sp, sizeof(sp))) gSysPool = sp ? 1 : 0;
 	// IntelXe Manager's power settings, kept in NVRAM, read before SLPC starts (xe_core.cpp sends them at its init):
 	// intelxe-gpu-profile 0 base / 1 power saving (SLPC_PARAM_POWER_PROFILE), intelxe-gpu-min-mhz and intelxe-gpu-max-mhz
 	// (SLPC global min / max; 0 = the default). "ok" or anything not a number counts as absent.
@@ -1093,6 +1107,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs_async);
 	sysctl_register_oid(&sysctl__debug_intelxe_ws_high_prio);
+	sysctl_register_oid(&sysctl__debug_intelxe_sys_pool);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_list);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_wsfull);
@@ -1231,6 +1246,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_fd_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_list);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_stats);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_pool);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ws_high_prio);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_flat_ccs_async);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sys_flat_ccs);
@@ -1740,10 +1756,77 @@ void IntelXe::programPatMocs(uint32_t gt) {
 	for (int i = 0; i < 16; i++) wr(gt + GLOBAL_MOCS0 + i * 4, mocs[i < 5 ? i : 4]);
 }
 
+static int gClflushopt = -1;
+bool hasClflushopt() {
+	int v = gClflushopt;
+	if (v < 0) {
+		uint32_t maxLeaf = 0, b = 0, c = 0, d = 0;
+		asm volatile("cpuid" : "+a"(maxLeaf), "=b"(b), "=c"(c), "=d"(d));
+		v = 0;
+		if (maxLeaf >= 7) {
+			uint32_t a = 7;
+			c = 0;
+			asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+			v = (b & (1u << 23)) ? 1 : 0;   // CPUID.(EAX=7, ECX=0):EBX.CLFLUSHOPT[bit 23]
+		}
+		gClflushopt = v;
+	}
+	return v != 0;
+}
+
 void flushRange(void *p, size_t len) {
-	for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ul, e = reinterpret_cast<uintptr_t>(p) + len; a < e; a += 64)
-		asm volatile("clflush (%0)" : : "r"(a) : "memory");
+	if (!p || !len) return;
+	const uintptr_t s = reinterpret_cast<uintptr_t>(p) & ~63ul;
+	const uintptr_t e = reinterpret_cast<uintptr_t>(p) + len;
+	if (hasClflushopt()) {
+		for (uintptr_t a = s; a < e; a += 64)
+			asm volatile("clflushopt (%0)" : : "r"(a) : "memory");
+	} else {
+		for (uintptr_t a = s; a < e; a += 64)
+			asm volatile("clflush (%0)" : : "r"(a) : "memory");
+	}
 	asm volatile("mfence" : : : "memory");
+}
+
+// Non-temporal streaming zero using 64-bit integer movnti + sfence (zero FPU/SSE state, safe in XNU kernel mode).
+// Caller invariant: [p, p+len) has no lines resident in CPU L1/L2/L3, so movnti streams straight to DRAM without cache pollution.
+void zeroStreaming(void *p, size_t len) {
+	if (!p || !len) return;
+	uint8_t *b = static_cast<uint8_t *>(p);
+	size_t n = len;
+	if (uintptr_t mis = reinterpret_cast<uintptr_t>(b) & 7ul) {
+		size_t head = 8 - mis;
+		if (head > n) head = n;
+		bzero(b, head);
+		flushRange(b, head);
+		b += head;
+		n -= head;
+	}
+	const uint64_t z = 0;
+	while (n >= 64) {
+		asm volatile(
+			"movnti %1,   (%0)\n\t"
+			"movnti %1,  8(%0)\n\t"
+			"movnti %1, 16(%0)\n\t"
+			"movnti %1, 24(%0)\n\t"
+			"movnti %1, 32(%0)\n\t"
+			"movnti %1, 40(%0)\n\t"
+			"movnti %1, 48(%0)\n\t"
+			"movnti %1, 56(%0)\n\t"
+			: : "r"(b), "r"(z) : "memory");
+		b += 64;
+		n -= 64;
+	}
+	while (n >= 8) {
+		asm volatile("movnti %1, (%0)" : : "r"(b), "r"(z) : "memory");
+		b += 8;
+		n -= 8;
+	}
+	asm volatile("sfence" : : : "memory");
+	if (n) {
+		bzero(b, n);
+		flushRange(b, n);
+	}
 }
 
 // Every GGTT mapping made here, with the device addresses of its pages (DmaMap: IOVAs under VT-d), so resume can write

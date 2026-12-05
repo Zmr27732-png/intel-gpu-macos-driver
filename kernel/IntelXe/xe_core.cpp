@@ -27,6 +27,7 @@
 //   (leaf: the object fd records; taken under client locks and gClientsLock, nothing but reference increments inside).
 #include "IntelXe.h"
 #include "lrc.h"
+#include "xe_syspool.h"
 #include "xe_vram.h"
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
@@ -180,6 +181,7 @@ static void migQueueInit();
 int gSysFlatCcs = 1;
 int gSysFlatCcsAsync = 1;   // debug.intelxe.sys_flat_ccs_async: 1 = async multi-slot (default), 0 = sync single-slot
 int gWsHighPrio = 1;        // debug.intelxe.ws_high_prio: 1 = promote WindowServer exec queues to GuC HIGH priority + low-latency
+int gSysPool = 1;           // debug.intelxe.sys_pool: 1 = LNL wired pre-DMA-mapped system BO pool with movnti zeroing (default), 0 = off
 static bool gSysCcsOk;
 static volatile SInt32 gCcsActiveN;
 static struct {
@@ -325,6 +327,8 @@ struct XeBo {
 	bool compWarned;
 	bool ccsCleared;            // lnl M4: system-memory flat CCS metadata cleared via XY_CTRL_SURF_COPY_BLT
 	uint32_t ccsTlbSeq;         // async migrate-VM TLB invalidation seqno from sysCcsClear (awaited in boPut if pending)
+	bool cpuTouched;            // system BO was read/written/mapped by CPU since birth flushRange (syspool needs flush before movnti)
+	bool cohBound;              // system BO was bound with a coherent Xe2 PAT (may reside in LLC; syspool needs flush before movnti)
 	bool noMove;                // its binding records could not be split (no memory): they do not describe its PTEs exactly
 	uint32_t pmGen;             // suspend: saved in this round already
 	uint64_t pmVa;              // suspend: its backup's address in the migrate VM
@@ -737,6 +741,122 @@ static uint64_t boDpa(const XeBo *bo, uint64_t off, uint64_t *runLeft = nullptr)
 
 static void boGet(XeBo *bo) { OSIncrementAtomic(&bo->refs); }
 
+// ─── LNL wired + pre-DMA-mapped system-memory BO pool (xe_syspool.h, leaf lock gSysPoolLock) ──────────────────────
+struct SysPoolPayload {
+	IOBufferMemoryDescriptor *sys;
+	DmaMap dma;
+	bool needFlush;
+};
+static xesyspool::Table<SysPoolPayload> gSysPoolTbl;
+static IOLock *gSysPoolLock;
+static uint64_t gSysPoolNextReapNs, gSysPoolFastZeros, gSysPoolFlushZeros;
+
+static void sysPoolFreeDead(xesyspool::Entry<SysPoolPayload> *dead, uint32_t nd) {
+	for (uint32_t i = 0; i < nd; i++) {
+		dead[i].payload.dma.unmap();
+		OSSafeReleaseNULL(dead[i].payload.sys);
+	}
+}
+
+static bool sysPoolAcquire(uint64_t size, IOBufferMemoryDescriptor **sysOut, DmaMap *dmaOut) {
+	if (!gSysPool || !gSysPoolLock || !gXePlat || xePlatformHasVram(gXePlat) || !xesyspool::eligibleSize(size)) return false;
+	xesyspool::Entry<SysPoolPayload> got = {}, dead[4];
+	uint32_t nd = 0;
+	IOLockLock(gSysPoolLock);
+	const bool hit = xesyspool::take(&gSysPoolTbl, size, nowNs(), &got, dead, &nd, 4);
+	IOLockUnlock(gSysPoolLock);
+	sysPoolFreeDead(dead, nd);
+	if (!hit) return false;
+	void *p = got.payload.sys->getBytesNoCopy();
+	if (got.payload.needFlush) {
+		bzero(p, size);
+		flushRange(p, size);
+		OSAddAtomic64(1, reinterpret_cast<SInt64 *>(&gSysPoolFlushZeros));
+	} else {
+		zeroStreaming(p, size);
+		OSAddAtomic64(1, reinterpret_cast<SInt64 *>(&gSysPoolFastZeros));
+	}
+	*sysOut = got.payload.sys;
+	*dmaOut = got.payload.dma;
+	return true;
+}
+
+static bool sysPoolPut(XeBo *bo) {
+	if (!gSysPool || !gSysPoolLock || !gXePlat || xePlatformHasVram(gXePlat) || gSuspended || gResetting || !gDev || !gDev->up)
+		return false;
+	if (!bo || bo->vram || !bo->sys || !bo->dma.cmd || !bo->dma.n || bo->user || bo->exported) return false;
+	if (!bo->sysRefs || (uint32_t)bo->sys->getRetainCount() != bo->sysRefs || bo->sys->getLength() != bo->size ||
+		!xesyspool::eligibleSize(bo->size))
+		return false;
+	const SysPoolPayload pl = {bo->sys, bo->dma, bo->cpuTouched || bo->cohBound};
+	const uint64_t now = nowNs();
+	for (uint32_t tries = 0; tries < 16; tries++) {
+		xesyspool::Entry<SysPoolPayload> dead[4];
+		uint32_t nd = 0;
+		IOLockLock(gSysPoolLock);
+		const bool ok = xesyspool::put(&gSysPoolTbl, bo->size, pl, now, dead, &nd, 4);
+		IOLockUnlock(gSysPoolLock);
+		sysPoolFreeDead(dead, nd);
+		if (ok) {
+			bo->sys = nullptr;
+			bo->dma = {};
+			return true;
+		}
+		if (nd < 4) break;
+	}
+	return false;
+}
+
+static void sysPoolReap() {
+	if (!gSysPoolLock || !gSysPoolTbl.count) return;
+	const uint64_t now = nowNs();
+	if (now < gSysPoolNextReapNs) return;
+	gSysPoolNextReapNs = now + 1000000000ull;
+	for (;;) {
+		xesyspool::Entry<SysPoolPayload> dead[4];
+		uint32_t nd = 0;
+		IOLockLock(gSysPoolLock);
+		xesyspool::sweep(&gSysPoolTbl, now, dead, &nd, 4);
+		IOLockUnlock(gSysPoolLock);
+		if (!nd) break;
+		sysPoolFreeDead(dead, nd);
+	}
+}
+
+uint64_t xeSysPoolDrain() {
+	if (!gSysPoolLock) return 0;
+	uint64_t freed = 0;
+	for (;;) {
+		xesyspool::Entry<SysPoolPayload> dead[4];
+		uint32_t nd = 0;
+		IOLockLock(gSysPoolLock);
+		xesyspool::drainAll(&gSysPoolTbl, dead, &nd, 4);
+		IOLockUnlock(gSysPoolLock);
+		if (!nd) break;
+		for (uint32_t i = 0; i < nd; i++) freed += dead[i].size;
+		sysPoolFreeDead(dead, nd);
+	}
+	return freed;
+}
+
+int xeSysPoolStats(char *out, size_t len) {
+	if (!gSysPoolLock) return 0;
+	IOLockLock(gSysPoolLock);
+	const uint32_t cnt = gSysPoolTbl.count;
+	const uint64_t bytes = gSysPoolTbl.bytes, hits = gSysPoolTbl.hits, misses = gSysPoolTbl.misses;
+	const uint64_t hitB = gSysPoolTbl.hitBytes, missB = gSysPoolTbl.missBytes;
+	const uint64_t parked = gSysPoolTbl.parked, evicted = gSysPoolTbl.evicted, drained = gSysPoolTbl.drained;
+	IOLockUnlock(gSysPoolLock);
+	return snprintf(out, len,
+		"sys_pool: on %d, clflushopt %d, live %u (%llu MB), hits %llu (%llu MB; movnti %llu, flush %llu), "
+		"misses %llu (%llu MB), parked %llu, evicted %llu, drained %llu\n",
+		gSysPool, hasClflushopt() ? 1 : 0, cnt, (unsigned long long)(bytes >> 20),
+		(unsigned long long)hits, (unsigned long long)(hitB >> 20),
+		(unsigned long long)gSysPoolFastZeros, (unsigned long long)gSysPoolFlushZeros,
+		(unsigned long long)misses, (unsigned long long)(missB >> 20),
+		(unsigned long long)parked, (unsigned long long)evicted, (unsigned long long)drained);
+}
+
 static volatile SInt32 gDontneedBos;
 static volatile SInt32 gExportedBoLive;   // rb7t: BOs that were PRIME-exported, alive
 static void boPut(XeBo *bo) {
@@ -749,10 +869,12 @@ static void boPut(XeBo *bo) {
 		tlbWait(nullptr, bo->ccsTlbSeq);
 	}
 	if (bo->sys) OSAddAtomic64(-(SInt64)bo->size, const_cast<SInt64 *>(&gSysUsed));
-	bo->dma.unmap();   // the GPU is done with it: its last binding's invalidation has completed
+	if (!sysPoolPut(bo)) {
+		bo->dma.unmap();   // the GPU is done with it: its last binding's invalidation has completed
+		OSSafeReleaseNULL(bo->sys);
+	}
 	OSSafeReleaseNULL(bo->revokeKeep[0]);   // barwin2: the mapping is gone (it held the BO)
 	OSSafeReleaseNULL(bo->revokeKeep[1]);
-	OSSafeReleaseNULL(bo->sys);
 	if (bo->user) { bo->user->complete(); OSSafeReleaseNULL(bo->user); }
 	IOFree(bo, sizeof(*bo));
 }
@@ -3047,9 +3169,19 @@ int gVcsSingle = 0;   // rb7o debug.intelxe.vcs_single: 1 = video queues on thei
 // time. 0 = off. (rb8e: WAS described as having no run-time check, which the TDR has had since 0.1.0.)
 int gJobTimeoutMs = 10000;
 
+// Xe2 PAT indices with coh != 0 (COH_1WAY / COH_2WAY): 1, 2, 4, 5, 7, 22, 23, 26, 27, 30, 31.
+static inline bool xe2PatCoherent(uint16_t pat) {
+	static constexpr uint32_t kCohMask =
+		(1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 7) |
+		(1u << 22) | (1u << 23) | (1u << 26) | (1u << 27) | (1u << 30) | (1u << 31);
+	return pat < 32 && ((kCohMask >> pat) & 1u) != 0;
+}
+
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
-	MapReq r = {(flags & DRM_XE_VM_BIND_FLAG_NULL) ? nullptr : bo, off, addr, range, pat, flags, ctx, 0, 0, 0,
+	XeBo *mapBo = (flags & DRM_XE_VM_BIND_FLAG_NULL) ? nullptr : bo;
+	if (mapBo && !mapBo->vram && xe2PatCoherent(pat)) mapBo->cohBound = true;
+	MapReq r = {mapBo, off, addr, range, pat, flags, ctx, 0, 0, 0,
 		kernelHuge || gHugePages != 0, (flags & DRM_XE_VM_BIND_FLAG_NULL) != 0};
 	return ptRange(r, vm->top, addr, addr + range);
 }
@@ -4762,6 +4894,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	xeTlbWordPublish();   // tlbinring: backstop (every site that moves the done seqnos publishes already)
 	deferReap();
 	sysCcsReap();      // lnl M4 async: unmap & seal completed system flat-CCS clear slots
+	sysPoolReap();     // lnl: sweep idle wired system BO pool entries (throttled to 1/s)
 	ufAsyncRun();      // rb8e: bind user fences whose fence has signaled
 	bindPoke();        // rb8f: queued binds whose in-fences may have signaled
 	// Waiting jobs are looked at again when something they can wait for completes: every job completion interrupts and
@@ -4816,6 +4949,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 	bool outstanding = false, banned = false, kick = false;
 	const char *reset = gResetReq ? gResetWhy : nullptr;
 	xeTlbWordPublish();   // tlbinring: backstop for a job waiting in the ring for an invalidation
+	sysPoolReap();
 	IOLockLock(gSchedLock);
 	gWatchArmed = false;
 	for (uint32_t g = 0; g < 2 && !reset && !gResetting; g++)
@@ -5229,6 +5363,7 @@ static const uint32_t *vaToCpu(XeVm *vm, uint64_t va, uint32_t *avail) {
 		*avail = (uint32_t)(0x1000 - (off & 0xfff)) / 4;
 		if (b.bo->vram) return boVisible(b.bo) ? reinterpret_cast<const uint32_t *>(const_cast<uint64_t *>(vram64(boDpa(b.bo, off)))) : nullptr;
 		if (!b.bo->sys) return nullptr;   // userptr: the caller's pages have no kernel mapping here
+		b.bo->cpuTouched = true;
 		flushRange(static_cast<uint8_t *>(b.bo->sys->getBytesNoCopy()) + off, 0x1000 - (off & 0xfff));
 		return reinterpret_cast<const uint32_t *>(static_cast<uint8_t *>(b.bo->sys->getBytesNoCopy()) + off);
 	}
@@ -6582,9 +6717,11 @@ static uint64_t purgeClient(XeClientState *c, uint64_t need, uint32_t what) {
 // order gClientsLock -> client lock, as xeScanoutPin). Afterwards the freed memory is waited for, so a retried
 // allocation finds it. Returns the bytes freed.
 static uint64_t purgeAll(XeClientState *self, uint64_t need, uint32_t what) {
-	if (!gDev || !gDev->up || gSuspended || gDontneedBos <= 0) return 0;
+	if (!gDev || !gDev->up || gSuspended) return 0;
+	uint64_t freed = (what & kPurgeSys) ? xeSysPoolDrain() : 0;
+	if (gDontneedBos <= 0 || (need && freed >= need)) return freed;
 	gPurgeSt.passes++;
-	uint64_t freed = self ? purgeClient(self, need, what) : 0;
+	if (self) freed += purgeClient(self, need ? need - freed : 0, what);
 	if ((!need || freed < need) && (self ? IOLockTryLock(gClientsLock) : (IOLockLock(gClientsLock), true))) {
 		for (XeClientState *o = gClients; o && (!need || freed < need); o = o->next) {
 			if (o == self) continue;
@@ -7629,6 +7766,7 @@ static bool ufaStore(XeUfAsync *e) {
 		return true;
 	}
 	if (!bo->vram && bo->sys && e->boOff + 8 <= bo->size) {
+		bo->cpuTouched = true;
 		*reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(bo->sys->getBytesNoCopy()) + e->boOff) = e->value;
 		return true;
 	}
@@ -9021,6 +9159,7 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 	}
 	if (bo && !bo->vram && bo->sys) {
 		// On integrated GPUs without always-coherent sysmem (LNL), WC BOs must be mapped write-combined by the CPU.
+		bo->cpuTouched = true;
 		*wc = !xePlatformSysAlwaysCoherent(gXePlat) && bo->caching == DRM_XE_GEM_CPU_CACHING_WC;
 		bo->sys->retain();
 		m = bo->sys;
@@ -9441,6 +9580,7 @@ int xeSuspend() {
 		wakeAll();
 	}
 	sysCcsDrain();   // finish & unmap any in-flight async system flat-CCS clears before sleep
+	xeSysPoolDrain();   // release wired pooled system BOs before sleep
 	// The media GT's queues are idle now as well (or banned above): they are registered again with the media GuC at
 	// resume (xe_guc_submit_start on every GT), not banned; only a media GuC that does not come back bans them.
 	// every VRAM BO: the clients' handles and bindings, under every client's lock (no ioctl runs while they are held)
@@ -10008,13 +10148,19 @@ int xeSurfAdopt(IntelXeSurfAdopt *a) {
 			else if (bo->vram && !bo->hi) { vramFree(bo); bo->vram = false; err = ENOSPC; }   // never in the CPU window
 		} else {
 			bo->placement = 1;
-			bo->sys = gDev->allocSys(size, false);   // bzero'd by IntelXe::alloc
-			if (!bo->sys) err = ENOMEM;
-			else {
+			if (sysPoolAcquire(size, &bo->sys, &bo->dma)) {
 				OSAddAtomic64((SInt64)size, const_cast<SInt64 *>(&gSysUsed));
-				if (!bo->dma.map(bo->sys)) err = ENOMEM;
-				else flushRange(bo->sys->getBytesNoCopy(), size);   // flush initial zeros out of CPU cache
+			} else {
+				bo->sys = gDev->allocSys(size, false);   // bzero'd by IntelXe::alloc
+				if (!bo->sys && xeSysPoolDrain()) bo->sys = gDev->allocSys(size, false);
+				if (!bo->sys) err = ENOMEM;
+				else {
+					OSAddAtomic64((SInt64)size, const_cast<SInt64 *>(&gSysUsed));
+					if (!bo->dma.map(bo->sys)) err = ENOMEM;
+					else flushRange(bo->sys->getBytesNoCopy(), size);   // flush initial zeros out of CPU cache
+				}
 			}
+			if (!err && bo->sys) bo->sysRefs = (uint32_t)bo->sys->getRetainCount();
 		}
 	}
 	if (!err && hasVram && (err = vramClear(bo)) == 0)   // a backing never shows another process's old VRAM
@@ -10138,9 +10284,11 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 		if (!err && len) {
 			if (!bo->sys || len > bo->sys->getLength()) err = EINVAL;
 			else if (toSys) {
+				bo->cpuTouched = true;
 				flushRange(bo->sys->getBytesNoCopy(), len);
 				if (md->writeBytes(0, bo->sys->getBytesNoCopy(), len) != len) err = EFAULT;
 			} else {
+				bo->cpuTouched = true;
 				if (md->readBytes(0, bo->sys->getBytesNoCopy(), len) != len) err = EFAULT;
 				else flushRange(bo->sys->getBytesNoCopy(), len);
 			}
@@ -10487,6 +10635,7 @@ int xeCopyPinToPages(IntelXePinCopy *q) {
 		if (!bo->sys || q->len > bo->size) { q->err = EINVAL; return EINVAL; }
 		auto *md = static_cast<IOMemoryDescriptor *>(q->md);
 		if (md->prepare() != kIOReturnSuccess) { q->err = EFAULT; return EFAULT; }
+		bo->cpuTouched = true;
 		const IOByteCount wr = md->writeBytes(0, bo->sys->getBytesNoCopy(), q->len);
 		md->complete();
 		q->usec = 0;
@@ -11432,19 +11581,24 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 						g->size >> 10, spills);
 			}
 			if (!bo->vram) {
-				bo->sys = gDev->allocSys(g->size, false);
-				// rb7r: out of system memory: DONTNEED system BOs go first (xe_shrinker purges before it backs up)
-				if (!bo->sys && purgeAll(c, g->size, kPurgeSys)) bo->sys = gDev->allocSys(g->size, false);
-				if (!bo->sys) {
-					IOFree(bo, sizeof(*bo));
-					return ENOMEM;
+				if (sysPoolAcquire(g->size, &bo->sys, &bo->dma)) {
+					OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
+				} else {
+					bo->sys = gDev->allocSys(g->size, false);
+					// rb7r: out of system memory: drain wired syspool first, then DONTNEED system BOs (xe_shrinker)
+					if (!bo->sys && xeSysPoolDrain()) bo->sys = gDev->allocSys(g->size, false);
+					if (!bo->sys && purgeAll(c, g->size, kPurgeSys)) bo->sys = gDev->allocSys(g->size, false);
+					if (!bo->sys) {
+						IOFree(bo, sizeof(*bo));
+						return ENOMEM;
+					}
+					OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
+					if (!bo->dma.map(bo->sys)) {   // xe_tt_map_sg
+						boPut(bo);
+						return ENOMEM;
+					}
+					flushRange(bo->sys->getBytesNoCopy(), g->size);
 				}
-				OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
-				if (!bo->dma.map(bo->sys)) {   // xe_tt_map_sg
-					boPut(bo);
-					return ENOMEM;
-				}
-				flushRange(bo->sys->getBytesNoCopy(), g->size);
 				if (xeSysBoNeedsCcsClear(xePlatformSysCcs(gXePlat), gHasFlatCcs, gSysFlatCcs != 0 && gSysCcsOk, false,
 					bo->noComp, bo->caching)) {
 					if ((err = sysCcsClear(bo)) != 0) {
@@ -11579,6 +11733,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
+				bo->cpuTouched = true;
 				if (!fenceSignaled(bo->clear)) {
 					boGet(bo);
 					const XeFence clr = bo->clear;
@@ -12098,9 +12253,11 @@ bool xeCoreInit() {
 	gFaultLock = IOLockAlloc();
 	gNameLock = IOLockAlloc();
 	gBoLock = IOSimpleLockAlloc();
+	gSysPoolLock = IOLockAlloc();
+	xesyspool::init(&gSysPoolTbl);
 	gSurf = static_cast<SurfEntry *>(IOMallocZero(kSurfEntries * sizeof(SurfEntry)));
 	return gResLock && gSchedLock && gClientsLock && gTlbLock && gWaitLock && gUfaLock && gBjLock && gBindCall && gWorkCall && gReapCall && gWatchCall && gBoostCall && gDispCall && gSlpcSnapLock && gSurfLock &&
-		gFaultLock && gNameLock && gBoLock && gSurf && gSyncLock && xeFdInit();
+		gFaultLock && gNameLock && gBoLock && gSysPoolLock && gSurf && gSyncLock && xeFdInit();
 }
 
 void xeCoreFini() {
@@ -12111,6 +12268,7 @@ void xeCoreFini() {
 			thread_call_free(*t);
 			*t = nullptr;
 		}
+	xeSysPoolDrain();
 	if (gSurf) IOFree(gSurf, kSurfEntries * sizeof(SurfEntry));
 	gSurf = nullptr;
 	while (XeUfAsync *e = gUfaHead) {   // rb8e: none once every client has closed; unwired all the same
@@ -12120,7 +12278,7 @@ void xeCoreFini() {
 	gUfaTail = &gUfaHead;
 	gUfaN = 0;
 	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gMoveLock, &gMigPtLock, &gCcsClearLock, &gFaultLock, &gNameLock,
-		&gSyncLock, &gUfaLock, &gBjLock, &gSlpcSnapLock};
+		&gSyncLock, &gUfaLock, &gBjLock, &gSlpcSnapLock, &gSysPoolLock};
 	for (IOLock **l : locks)
 		if (*l) {
 			IOLockFree(*l);

@@ -450,7 +450,9 @@ int xeResume();   // xe_core.cpp: stop submissions, let the GPU go idle, then GD
 extern uint8_t gHwconfig[4096];
 extern uint32_t gHwconfigLen;
 void say(const char *fmt, ...) __printflike(1, 2);
+bool hasClflushopt();
 void flushRange(void *p, size_t len);
+void zeroStreaming(void *p, size_t len);
 // Flush the 16 dwords of a G2H message at ring index head, split at the ring's end: a plain 64-byte flush from the last
 // dwords ran past the buffer into an unmapped page (panic in gucPollGt on the media CT, 2026-10-28).
 static inline void flushRing(volatile uint32_t *ring, uint32_t head, uint32_t size) {
