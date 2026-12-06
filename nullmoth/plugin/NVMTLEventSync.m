@@ -9,6 +9,7 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 
 #define NVMTL_PART_SEQ_MAX   64u
 #define NVMTL_PART_FOLD_MAX  32u
+#define NVMTL_PART_SFOLD_MAX 32u
 #define NVMTL_PART_VPUB_MAX  64u
 
 // v2allAhead (NVMTL_LOCK_V2): every part of its command buffer has gone ahead, the pass no longer needs to look at it
@@ -35,6 +36,9 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
     __unsafe_unretained NVMTLTexture *seqTex[NVMTL_PART_SEQ_MAX]; uint32_t seq[NVMTL_PART_SEQ_MAX]; unsigned nSeq;
     __unsafe_unretained NVMTLTexture *fold[NVMTL_PART_FOLD_MAX]; void *foldImp[NVMTL_PART_FOLD_MAX], *foldScan[NVMTL_PART_FOLD_MAX]; unsigned nFold;
     BOOL foldP4[NVMTL_PART_FOLD_MAX];   // gpuperf phase 4: that folded copy skipped the IOSurface's pages (published with a newer mark)
+    // tiny pooled staging surface-outs (<= 128 KiB on unified memory): folded GPU copy into a pooled host buffer,
+    // copied into IOSurface pages right after submit completion (0 extra submits, 0 VM_BIND/TLB)
+    __unsafe_unretained NVMTLTexture *sfold[NVMTL_PART_SFOLD_MAX]; void *sfoldStage[NVMTL_PART_SFOLD_MAX]; unsigned nSfold;
     // implicit IOSurface sync (nvmtl_vk_isync), outside WindowServer: the folded surfaces are published when the part is
     // submitted (their fences are attached, the seed moves), and the command buffer is scheduled only after that
     __unsafe_unretained NVMTLCommandBuffer *owner; BOOL isyncPublish, foldPublished;
@@ -572,6 +576,24 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     if (!base || !row) { nvmtl_fold_missed(r, "no base address"); return; }
+    const size_t min_sv = nvmtl_sv_min_bytes();
+    if (min_sv && !nvmtl_is_ws() && part->nSfold < NVMTL_PART_SFOLD_MAX && row * (size_t)r->_i.h <= min_sv) {
+        for (unsigned i = 0; i < part->nSfold; i++) if (part->sfold[i] == t) return;
+        const size_t bpp = r->_i.bpp ? r->_i.bpp : 4;
+        const uint32_t cols = (r->_i.bw > 1) ? (r->_i.w + r->_i.bw - 1) / r->_i.bw : r->_i.w;
+        const uint32_t rows = (r->_i.bh > 1) ? (r->_i.h + r->_i.bh - 1) / r->_i.bh : r->_i.h;
+        const size_t bytes = (size_t)cols * (size_t)rows * bpp;
+        void *slot = nvmtl_vk_tiny_stage_acquire(bytes);
+        if (slot) {
+            if (nvmtl_vk_cmd_image_to_tiny_stage(&part->commands, &r->_i, slot) == 0) {
+                part->sfold[part->nSfold] = t;
+                part->sfoldStage[part->nSfold++] = slot;
+                nvmtl_surfcensus(r, 1);
+                return;
+            }
+            nvmtl_vk_tiny_stage_release(slot);
+        }
+    }
     nvmtl_surfimp *imp = nvmtl_surfimp_get(r->_surf, true);
     if (!imp) { nvmtl_fold_missed(r, "no writable page import"); return; }
     // a surface WindowServer presents through a scan-out buffer (stage 3) gets that copy in the same place
@@ -612,6 +634,14 @@ static void nvmtl_fold_release(NVMTLSubmissionPart *part) {
         nvmtl_scanbuf_release((nvmtl_scanbuf *)part->foldScan[i]); part->foldScan[i] = NULL;
     }
     part->nFold = 0;
+    for (unsigned i = 0; i < part->nSfold; i++) {
+        if (part->sfoldStage[i]) { nvmtl_vk_tiny_stage_release(part->sfoldStage[i]); part->sfoldStage[i] = NULL; }
+    }
+    part->nSfold = 0;
+}
+static int nvmtl_part_sfold_index(NVMTLSubmissionPart *part, NVMTLTexture *t) {
+    for (unsigned i = 0; i < part->nSfold; i++) if (part->sfold[i] == t && part->sfoldStage[i]) return (int)i;
+    return -1;
 }
 static BOOL nvmtl_part_vpub(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
@@ -1319,8 +1349,16 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             }
             for (NVMTLTexture *texture in landed) {
                 nvmtl_surface_out_order(part, texture);
+                int sfidx = -1;
                 if (nvmtl_part_vpub(part, texture)) { if (!part->vpubDone) (void)[texture nvmtlSurfaceOutDirtied:YES]; }   // B580 VRAM-shared
                 else if (nvmtl_part_folded(part, texture)) { if (!part->foldPublished) [texture nvmtlSurfaceOutFoldedP4:nvmtl_part_folded_p4(part, texture)]; }   // the part's own commands copied it
+                else if ((sfidx = nvmtl_part_sfold_index(part, texture)) >= 0) {
+                    void *slot = part->sfoldStage[sfidx];
+                    part->sfoldStage[sfidx] = NULL;
+                    BOOL ok = [texture nvmtlSurfaceOutTinyFolded:slot];
+                    nvmtl_vk_tiny_stage_release(slot);
+                    if (!ok) published = NO;
+                }
                 else if (![texture nvmtlSurfaceOut]) published = NO;
             }
             nvmtl_fold_release(part);
