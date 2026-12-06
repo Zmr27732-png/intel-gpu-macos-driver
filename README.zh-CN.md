@@ -45,6 +45,8 @@
 - **Edge 158+ 与 Safari (`WebKit.GPU`) 沙盒完整支持**：
   - 补充 `XDG_RUNTIME_DIR` 兜底与扩容 `NVMTL_SURFIMP_SLOTS`（`16 -> 48`）。
   - VideoToolbox 硬解动态库改为经 `nvmtl_companion()` 优先解析 SSV bundle 内的 `Contents/Frameworks/nvmtl/`，配合打包进 SSV 的 `@loader_path` 解码库与一键脚本 `user/tools/install-safari-ssv.sh`，实测 Safari **4K H.264 Vulkan Video 直解 + 零 CPU 拷贝（`VCS0` 硬解、0 错误）**；并缓存沙盒内 `/dev/null` 与 `debug.intelxe.sys_flat_ccs` 拒绝状态，消除日志刷屏。
+- **着色器翻译器（`libnvmtl_translate.dylib` / `metal2vulkan`）WebGL2 阴影修复**：
+  - 补全 1 元素 `byval([1 x ptr addrspace(2)])` `array<sampler, 1>` 的 `SamplerArray` 识别，并修复 helper 内联时丢失 `splat (...)` 常量关键字的问题，彻底解决 ANGLE Metal 下 Three.js `PCFShadowMap`（`air.sample_compare_depth_2d.f32`）触发 `GL_CONTEXT_LOST_KHR` 导致 3D 画面空白的缺陷。
 
 ### 5. `HybridPM.kext` 与 GitHub Actions CI
 - **Lunar Lake (`0xBD`) 混合核调频**：`HybridPM.kext` 支持 4P + 4 LP-E 核（`_rdmsr_carefully` 保护），P 核可正常睿频至 4.0+ GHz。
@@ -94,6 +96,7 @@
    ```
 2. 将 **`NVMTLDriverLib.bundle`**（内含最新版 `NVMTLDriver`，执行 `sudo codesign -f -s - /Library/GPUBundles/NVMTLDriverLib.bundle`）及 **`nvmtl/`**（`libvulkan_intel.dylib`、`intel_icd.json`、`libintelxeav1dec.dylib`、`libintelxevenc.dylib`、`libavcodec.63.dylib`、`libavutil.61.dylib`）安装至 `/Library/GPUBundles/`。
 3. **重启系统**（让 `WindowServer` 重新加载新版 `NVMTLDriver`）。
+   > **首次开机提示**：新机器第一次安装驱动（或升级 `libnvmtl_translate.dylib`）后首次进桌面，`WindowServer` 需要在后台把 macOS 26 Tahoe 的 QuartzCore / Liquid Glass 着色器一次性冷编译进 `spvcache`（轻薄本 12 W 功耗墙下约需 3–5 分钟，期间 Dock/桌面会短暂偏卡，属正常现象）；编译完成后以后重启和日常使用均直接命中磁盘缓存，立刻恢复丝滑。
 4. **（可选）一键启用 Safari Metal 与 4K 硬件视频解码**：
    完成上述 `/Library/GPUBundles` 安装后，在解压出的 `macOS-Runtime` 目录内运行一条命令并重启即可（无需 Xcode CLT；回滚用 `--uninstall`）：
    ```bash

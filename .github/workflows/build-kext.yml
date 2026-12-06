@@ -169,6 +169,22 @@ jobs:
             user/tools/sigcheck.c -o build/out/sigcheck
           codesign -f -s - build/out/sigcheck
 
+          echo "=== Building & testing libnvmtl_translate.dylib (x86_64-apple-darwin) ==="
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add x86_64-apple-darwin
+          (
+            cd nullmoth/translator
+            cargo test --manifest-path translator/Cargo.toml --lib native_single_element_byval_sampler_array_with_sample_compare_depth_2d
+            cargo test --manifest-path translator/Cargo.toml --lib splat_constant_call_argument_keeps_splat_keyword
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml --target-dir "$PWD/../../build/xlate-target"
+          )
+          cp build/xlate-target/x86_64-apple-darwin/release/libnvmtl_translate.dylib build/out/libnvmtl_translate.dylib
+          strip -S build/out/libnvmtl_translate.dylib
+          install_name_tool -id @rpath/libnvmtl_translate.dylib build/out/libnvmtl_translate.dylib 2>/dev/null || true
+          codesign -f -s - build/out/libnvmtl_translate.dylib
+
       - name: Assemble 2-zip Release bundle (EFI-Kexts + macOS-Runtime + SHA256SUMS)
         run: |
           set -euo pipefail
@@ -209,10 +225,11 @@ jobs:
           ditto build/nmx/NMXAccel.kext  "$RT_STAGE/Extensions/NMXAccel.kext"
           ditto build/nmx/NMXAGDC.kext   "$RT_STAGE/Extensions/NMXAGDC.kext"
 
-          # Overlay freshly built NVMTLDriver onto upstream NVMTLDriverLib.bundle and re-sign
+          # Overlay freshly built NVMTLDriver + libnvmtl_translate.dylib onto upstream NVMTLDriverLib.bundle and re-sign
           ditto "$UP_ROOT/Library/GPUBundles/NVMTLDriverLib.bundle" "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle"
           rm -f "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/"*.bak*
           install -m 755 build/out/NVMTLDriver "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/NVMTLDriver"
+          install -m 755 build/out/libnvmtl_translate.dylib "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/libnvmtl_translate.dylib"
           codesign -f -s - "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle"
 
           ditto "$UP_ROOT/Library/GPUBundles/nvmtl" "$RT_STAGE/GPUBundles/nvmtl"
@@ -252,6 +269,7 @@ jobs:
           file "$RT_STAGE/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"
           file "$RT_STAGE/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"
           file "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/NVMTLDriver"
+          file "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/libnvmtl_translate.dylib"
           /usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:XeProbe:XeProbeGuC" \
             "$EFI_STAGE/EFI/OC/Kexts/IntelXe.kext/Contents/Info.plist"
 

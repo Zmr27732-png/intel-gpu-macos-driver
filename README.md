@@ -46,6 +46,8 @@
 - **Edge 158+ & Safari (`WebKit.GPU`) Sandbox Support**:
   - Automatic `XDG_RUNTIME_DIR` fallback + expanded `NVMTL_SURFIMP_SLOTS` (`16 -> 48`).
   - VideoToolbox codec loading via `nvmtl_companion()` (resolves `<bundle>/Contents/Frameworks/nvmtl/` first) + `@loader_path`-rewritten decoder libraries packaged by one-command `user/tools/install-safari-ssv.sh`, enabling **Safari Metal + 4K Vulkan Video direct HW decode (`0 CPU copy`, `0 errors`)**; caches sandbox denials for `/dev/null` and `debug.intelxe.sys_flat_ccs` to eliminate kernel log spam.
+- **Shader Translator (`libnvmtl_translate.dylib` / `metal2vulkan`) WebGL2 Shadow-Map Fix**:
+  - Recognizes 1-element `byval([1 x ptr addrspace(2)])` `array<sampler, 1>` parameters as `ParamBinding::SamplerArray` and preserves `splat (...)` constant arguments during helper inlining, fixing ANGLE Metal WebGL2 Three.js `PCFShadowMap` (`air.sample_compare_depth_2d.f32`) context-loss failures.
 
 ### 5. `HybridPM.kext` & CI
 - **Lunar Lake (`0xBD`) Hybrid CPU Scaling**: Enables full P-core turbo (4.0+ GHz) with `_rdmsr_carefully` guards.
@@ -85,6 +87,7 @@
 4. **macOS Userspace GPU Bundle (`/Library/GPUBundles/`)**:
    - Install `NVMTLDriverLib.bundle` (with the latest `NVMTLDriver` ad-hoc signed via `codesign -f -s -`) and `/Library/GPUBundles/nvmtl/*` (`libvulkan_intel.dylib`, `intel_icd.json`, `libintelxeav1dec.dylib`, `libintelxevenc.dylib`, `libavcodec.63.dylib`, `libavutil.61.dylib`).
    - Reboot so `WindowServer` reloads the new `NVMTLDriver`.
+   - **First-boot shader cache note**: On the very first boot after a fresh install (or after upgrading `libnvmtl_translate.dylib`), `WindowServer` cold-compiles macOS 26 Tahoe QuartzCore / Liquid Glass shaders into `spvcache` (~3–5 minutes of elevated `WindowServer` CPU); let it finish once — all subsequent boots and daily use hit the disk cache instantly.
 5. **(Optional) One-Command Safari Metal & 4K Hardware Video Decode**:
    - After installing `/Library/GPUBundles/`, run one command from the extracted `macOS-Runtime` folder and reboot (no Xcode CLT required; revert cleanly anytime with `--uninstall`):
      ```bash
