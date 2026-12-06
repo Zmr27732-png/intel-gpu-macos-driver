@@ -180,6 +180,7 @@ static void migQueueInit();
 //   2 = live runtime opt-in for WindowServer and apps when NVMTL_IGPU_CCS is unset
 int gSysFlatCcs = 1;
 int gSysFlatCcsAsync = 1;   // debug.intelxe.sys_flat_ccs_async: 1 = async multi-slot (default), 0 = sync single-slot
+int gSurfVramCcs = 1;       // debug.intelxe.surfvram_ccs (lnl): 1 = shared Tile4 IOSurfaces use Flat-CCS (4_TILED_LNL_CCS), 0 = uncompressed
 int gVcsFlushCcs = 7;       // debug.intelxe.vcs_flush_ccs (lnl): bit0=VCS/VECS MI_FLUSH_DW_CCS, bit1=BCS MI_FLUSH_DW_CCS, bit2=VCS video cache inval
 int gWsHighPrio = 1;        // debug.intelxe.ws_high_prio: 1 = promote WindowServer exec queues to GuC HIGH priority + low-latency
 int gSysPool = 1;           // debug.intelxe.sys_pool: 1 = LNL wired pre-DMA-mapped system BO pool with movnti zeroing (default), 0 = off
@@ -323,6 +324,7 @@ struct XeBo {
 	volatile bool migrating;    // a move is in progress (the moving client's lock may be dropped while it waits)
 	bool scanout;               // DRM_XE_GEM_CREATE_FLAG_SCANOUT: one physical run (NMXAccel pins it by DPA), never moves
 	bool noComp;                // DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION: no compressed PAT may map it
+	bool compOnly;              // lnl shared 4_TILED_LNL_CCS surfvram backing: must only be bound with compressed PAT
 	bool compBound;             // sticky: bound with a compressed PAT at least once, so its VRAM may hold compressed data
 	                            // (copies out of it read through the compressed identity map: kIdentCompVa)
 	bool compWarned;
@@ -614,11 +616,13 @@ struct XeClientState {
 	struct { uint64_t addr, value; XeBindFence f; XeUfState *st; } lateUf[8];   // rb8d: the whole bind fence (clear,
 	                                                                           // invalidation); rb8f: its VMA state
 	uint32_t nLateUf;
+	bool svCcsCap;              // lnl: client opted in to I915_FORMAT_MOD_4_TILED_LNL_CCS shared IOSurfaces
 };
 static XeClientState *gClients;
 // INTELXE_CAP_SURFACE_VRAM_LAYOUT: the WindowServer client that imported with SURFACE_VRAM2 (its plugin reads tiled
 // backings); cleared when that client goes (gClientsLock)
 static XeClientState *gSVLayoutReader;
+static XeClientState *gSVCcsReader;   // lnl: WindowServer client that opted in to 4_TILED_LNL_CCS backings (gClientsLock)
 
 static uint32_t slotWord(uint32_t slot, uint32_t i) {
 	auto *p = static_cast<volatile uint32_t *>(gSeqnoMem->getBytesNoCopy()) + slot * (kSlotBytes / 4);
@@ -8251,7 +8255,7 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 				bo = pre ? pre : static_cast<XeBo *>(c->bos.get(op.obj));
 				// xe_vm_bind_ioctl_validate_bo, in its overflow-safe form (WAS obj_offset + range > size, which wraps)
 				if (!bo || op.range > bo->size || op.obj_offset > bo->size - op.range) return EINVAL;
-				if (!xeVmBindCompCheck(xePlatformHasVram(gXePlat), bo->vram, bo->noComp, bo->ccsCleared, comp)) {
+				if (!xeVmBindCompCheck(xePlatformHasVram(gXePlat), bo->vram, bo->noComp, bo->ccsCleared, comp, bo->compOnly)) {
 					if (!bo->noComp && comp && !bo->vram && !xePlatformHasVram(gXePlat)) gSysCcsSt.compRefused++;
 					return EINVAL;   // xe_vm_bind_ioctl_validate_bo (+ LNL flat-CCS guard)
 				}
@@ -8889,6 +8893,7 @@ void xeClientDestroy(XeClientState *c) {
 			break;
 		}
 	if (gSVLayoutReader == c) gSVLayoutReader = nullptr;
+	if (gSVCcsReader == c) gSVCcsReader = nullptr;
 	IOLockUnlock(gClientsLock);
 	IOLockLock(c->lock);
 	c->dying = true;
@@ -10072,6 +10077,7 @@ static int surfaceWait(XeClientState *c, const drm_intelxe_surface_fence_wait &w
 // (gSurfVram, SurfVram, gSV, gSVLock ...: declared before the suspend code, which saves the backings too)
 struct SVStats { uint32_t adopts, refused, budget, imports, importMiss, dirty, dirtyFail, pageoffs, pageons, copyFail, copyTimeouts, pinPageoffs; uint64_t copyUs;
 	uint32_t v2Imports, layoutBusy, pageoffsT4, pageonsT4;   // SURFACE_VRAM2 imports, layout EBUSY refusals, Tile4 copies
+	uint32_t pageoffsT4Ccs, pageonsT4Ccs;                    // lnl: compressed Tile4+Flat-CCS page-offs / page-ons
 	uint32_t demotedMarks;      // rb7f: SURFACE_DIRTY marks answered "demoted" (the writer copies out itself)
 	uint32_t sameHandle; };     // rb7m: imports answered with the client's existing handle (SAME_HANDLE)
 static SVStats gSVSt;
@@ -10088,7 +10094,7 @@ static SVStats gSVSt;
 //     (a full-screen app's own drawable) is still shared, none is made. 0: as rb7p (WindowServer makes them).
 //   debug.intelxe.surfvram_list: every live backing with its creator, age, size class and counters, and the event ring.
 int gSurfVramWsFull = 1;
-struct SvCreator { thread_t th; int pid; char name[24]; };
+struct SvCreator { thread_t th; int pid; char name[24]; bool wantCcs; };
 static SvCreator gSVCreating[8];                 // gSVLock: the SURFACE_VRAM creates in flight (xeSurfAdopt names them)
 static struct { uint32_t wsCreates, wsBig, wsBigImportOnly, wsBigImported, wsBigPrivate, wsBigMade, frameUnknown;
 	uint32_t dirtyBy[11];                          // SURFACE_DIRTY failures by NMX_SV_* status; [10]: the call itself failed
@@ -10156,15 +10162,21 @@ int xeSurfAdopt(IntelXeSurfAdopt *a) {
 		IOLockUnlock(gSVLock);
 		return ENOSPC;
 	}
+	bool wantCcs = false;
+	{   // lnl: check if the SURFACE_VRAM2 create on this thread requested Flat-CCS compression
+		const thread_t th = current_thread();
+		for (const SvCreator &k : gSVCreating) if (k.th == th) { wantCcs = k.wantCcs; break; }
+	}
 	gSVBytes += size;   // reserved while the backing is made (the lock is dropped)
 	IOLockUnlock(gSVLock);
 	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	auto *e = static_cast<SurfVram *>(IOMallocZero(sizeof(SurfVram)));
 	int err = (bo && e) ? 0 : ENOMEM;
 	if (!err) {
-		bo->size = size; bo->refs = 1; bo->noComp = true; bo->noMove = true; bo->pins = 1;
+		bo->size = size; bo->refs = 1; bo->noComp = !wantCcs; bo->noMove = true; bo->pins = 1;
 		bo->caching = DRM_XE_GEM_CPU_CACHING_WC;
 		if (hasVram) {
+			bo->noComp = true;   // discrete VRAM backings stay uncompressed
 			bo->placement = 2;
 			if (!vramAllocBo(bo, size, false, true) && !vramAllocBo(bo, size, false, false)) err = ENOSPC;
 			else if (bo->vram && !bo->hi) { vramFree(bo); bo->vram = false; err = ENOSPC; }   // never in the CPU window
@@ -10183,6 +10195,15 @@ int xeSurfAdopt(IntelXeSurfAdopt *a) {
 				}
 			}
 			if (!err && bo->sys) bo->sysRefs = (uint32_t)bo->sys->getRetainCount();
+			if (!err && wantCcs) {
+				// Clear hidden Flat-CCS metadata via XY_CTRL_SURF_COPY_BLT (async multi-slot); if clear fails, fail
+				// adoption cleanly BEFORE VM_BIND so ANV never receives a PAT-12 bind error (which triggers device-lost).
+				if (sysCcsClear(bo) != 0) {
+					bo->noComp = true;
+					bo->ccsCleared = false;
+					err = ENOMEM;
+				}
+			}
 		}
 	}
 	if (!err && hasVram && (err = vramClear(bo)) == 0)   // a backing never shows another process's old VRAM
@@ -10246,7 +10267,8 @@ static constexpr uint64_t kSurfTiledVa = 5ull << 40;   // the migrate VM's windo
 // between a Tile4 surface (pitch in dwords) and a linear one (pitch in bytes). Both 2D, one level, HALIGN_32 (128 bytes
 // at 32 bpp, isl_gfx125_choose_image_alignment_el for CCS-capable and linear color) / HALIGN_16 at 64 bpp, VALIGN_4,
 // MOCS index 3 (the migrate queue's, as MEM_COPY uses), uncompressed. src/dst: GPU addresses in the migrate VM.
-static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64_t tiled, uint64_t linear, bool boVram = true) {
+static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64_t tiled, uint64_t linear, bool boVram = true,
+	bool tiledCcs = false) {
 	const uint32_t bpp = l.cpp == 8 ? 3u : 2u;                // XY_BPP_64_BIT / XY_BPP_32_BIT
 	const uint32_t halign = l.cpp == 8 ? 0u : 1u;             // 16 or 32 elements: 128 bytes
 	const uint32_t tPitch = l.pitch / 4 - 1, lPitch = l.linPitch - 1;
@@ -10257,6 +10279,9 @@ static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64
 	const uint32_t dstMem = toSys ? 1u : boMem, srcMem = toSys ? boMem : 1u;
 	const uint32_t dims = 1u << 29 | (l.width - 1) << 14 | (l.height - 1);  // 2D, width - 1, height - 1
 	const uint32_t align = halign | 1u << 3;                                // VALIGN_4
+	// Xe2: decompression (toSys) is format-independent (Bspec 58797), PAT 12 handles it; compression on page-on (!toSys)
+	// supplies UNIFIED_COMPRESSION_FORMAT (Bspec 63919) in DW14 bits 4:0.
+	const uint32_t dstCompFmt = (!toSys && tiledCcs) ? xe2UnifiedCompFormat(l.cpp) : 0u;
 	uint32_t n = 0;
 	cmd[n++] = 2u << 29 | 0x41u << 22 | bpp << 19 | (22 - 2);
 	cmd[n++] = dstTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | dstPitch;   // MOCS index: uc_index
@@ -10268,8 +10293,8 @@ static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64
 	cmd[n++] = srcTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | srcPitch;
 	cmd[n++] = (uint32_t)src; cmd[n++] = (uint32_t)(src >> 32);
 	cmd[n++] = srcMem << 31;
-	cmd[n++] = 0; cmd[n++] = 0;                       // src compression format / clear address: none
-	cmd[n++] = 0; cmd[n++] = 0;                       // dst compression format / clear address: none
+	cmd[n++] = 0; cmd[n++] = 0;                       // src compression format / clear address (Xe2 decomp ignores format)
+	cmd[n++] = dstCompFmt; cmd[n++] = 0;              // dst compression format (Xe2 page-on) / clear address: none
 	cmd[n++] = dims;                                  // dst surface: type, width, height
 	cmd[n++] = 0;                                     // dst LOD 0, qpitch, depth 1
 	cmd[n++] = align;                                 // dst alignment, array index 0
@@ -10280,7 +10305,9 @@ static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64
 }
 static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t reqLen, bool toSys, uint32_t timeoutMs, uint64_t *usec,
 	const SvLayout *layout = nullptr, bool compSrc = false) {
-	const bool tiled = layout && layout->modifier == I915_FORMAT_MOD_4_TILED;
+	const bool tiledCcs = layout && layout->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS;
+	const bool tiled = layout && (layout->modifier == I915_FORMAT_MOD_4_TILED || tiledCcs);
+	if (tiledCcs && (bo->vram || !bo->ccsCleared)) return EINVAL;
 	if ((bo->vram || tiled) && (!gMigQ || !gMigVm)) { gSVQ.copyNoMig++; return ENXIO; }
 	if (tiled) {   // the pages hold the linear image: linear_pitch x height bytes of them
 		const uint64_t need = (uint64_t)layout->linPitch * layout->height;
@@ -10334,9 +10361,10 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 			if (!err) mapped = true;
 		}
 	}
-	if (!err && len && tiled) {   // the backing as one range (it may be in runs): PAT 0 on VRAM, PAT 2 (WB coherent) on sysmem
+	if (!err && len && tiled) {   // the backing as one range: PAT 0 on VRAM, PAT 12 (compressed UC) on LNL CCS, PAT 2 (WB coherent) otherwise
+		const uint8_t tiledPat = bo->vram ? 0 : (tiledCcs ? kPatCompUC : 2);
 		IOLockLock(gMigPtLock);
-		err = vmMap(gMigVm, bo, 0, bo->size, kSurfTiledVa, bo->vram ? 0 : 2, 0, &ctx, true);
+		err = vmMap(gMigVm, bo, 0, bo->size, kSurfTiledVa, tiledPat, 0, &ctx, true);
 		IOLockUnlock(gMigPtLock);
 		if (!err) tmapped = true;
 	}
@@ -10348,8 +10376,8 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 		uint32_t n = 0;
 		uint64_t off = 0;
 		uint32_t tcmd[24];
-		if (tiled) {   // one XY_BLOCK_COPY_BLT of the whole image, detiling towards the pages, tiling towards the backing
-			n = svBlockCopy(tcmd, *layout, toSys, kSurfTiledVa, kSurfVa, bo->vram);
+		if (tiled) {   // one XY_BLOCK_COPY_BLT of the whole image, detiling (+ decompressing on PAT 12) towards pages, tiling towards backing
+			n = svBlockCopy(tcmd, *layout, toSys, kSurfTiledVa, kSurfVa, bo->vram, tiledCcs);
 			err = queueSubmitKernel(gMigQ, 0, &last, tcmd, n);
 			n = 0;
 			off = len;
@@ -10641,7 +10669,10 @@ int xeSurfCopy(IntelXeSurfCopy *q) {
 	if (err) gSVSt.copyFail++;
 	else {
 		if (q->toSys) gSVSt.pageoffs++; else gSVSt.pageons++;
-		if (layout.modifier == I915_FORMAT_MOD_4_TILED) { if (q->toSys) gSVSt.pageoffsT4++; else gSVSt.pageonsT4++; }
+		if (layout.modifier == I915_FORMAT_MOD_4_TILED || layout.modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS) {
+			if (q->toSys) gSVSt.pageoffsT4++; else gSVSt.pageonsT4++;
+			if (layout.modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS) { if (q->toSys) gSVSt.pageoffsT4Ccs++; else gSVSt.pageonsT4Ccs++; }
+		}
 		gSVSt.copyUs += us;
 	}
 	return err;
@@ -10819,16 +10850,24 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 		}
 	}
 	const bool create = flags & INTELXE_SURFACE_VRAM_CREATE;
+	const bool ccsReady = xeSurfVramCcsAllowed(xePlatformHasVram(gXePlat), gHasFlatCcs, gSysCcsOk, gSysFlatCcs, gSurfVramCcs,
+		c->svCcsCap,
+		gSurfVram >= 2 && *static_cast<XeClientState *volatile *>(&gSVCcsReader) != nullptr &&
+			*static_cast<XeClientState *volatile *>(&gSVLayoutReader) != nullptr);
 	SvLayout want = {DRM_FORMAT_MOD_LINEAR, 0, 0, 0, 0, 0};
+	bool wantCcs = false;
 	if (v2l && create) {   // the layout the creator renders with (Linux: drm_mode_fb_cmd2 modifier + pitch, checked)
 		want = {v2l->modifier, v2l->pitch, v2l->cpp, v2l->width, v2l->height, v2l->linear_pitch};
-		if (want.modifier != DRM_FORMAT_MOD_LINEAR && want.modifier != I915_FORMAT_MOD_4_TILED) return EINVAL;
-		if (want.modifier == I915_FORMAT_MOD_4_TILED) {
+		if (want.modifier != DRM_FORMAT_MOD_LINEAR && want.modifier != I915_FORMAT_MOD_4_TILED &&
+			!(want.modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS && ccsReady))
+			return EINVAL;
+		if (want.modifier == I915_FORMAT_MOD_4_TILED || want.modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS) {
 			if ((want.cpp != 4 && want.cpp != 8) || !want.width || !want.height || want.width > 16384 || want.height > 16384 ||
 				!want.pitch || want.pitch % 128 || want.pitch / 4 > (1u << 18) || (uint64_t)want.width * want.cpp > want.pitch ||
 				want.linPitch < want.width * want.cpp || want.linPitch > (1u << 18) ||
 				(uint64_t)want.pitch * ((want.height + 31) & ~31u) > v->size)
 				return EINVAL;
+			if (ccsReady) wantCcs = true;
 		}
 	}
 	NMXSurfVramReq r = {};
@@ -10840,13 +10879,14 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 		IOLockLock(gSVLock);
 		for (int i = 0; i < 8; i++) if (!gSVCreating[i].th) {
 			slot = i; gSVCreating[i].th = current_thread(); gSVCreating[i].pid = c->pid;
+			gSVCreating[i].wantCcs = wantCcs;
 			strlcpy(gSVCreating[i].name, c->name, sizeof(gSVCreating[i].name));
 			break;
 		}
 		IOLockUnlock(gSVLock);
 	}
 	const IOReturn ret = svAccelCall("nmxSurfVram", &r);
-	if (slot >= 0) { IOLockLock(gSVLock); gSVCreating[slot].th = nullptr; IOLockUnlock(gSVLock); }
+	if (slot >= 0) { IOLockLock(gSVLock); gSVCreating[slot].th = nullptr; gSVCreating[slot].wantCcs = false; IOLockUnlock(gSVLock); }
 	int err = ret ? EOPNOTSUPP : svStatusErr(r.status);
 	if (!err && !r.entry) err = ENOENT;
 	if (ws && (v->flags & INTELXE_SURFACE_VRAM_CREATE) && (big || svMs() - gSVQ.wsFirstMs < 120000)) {
@@ -10866,14 +10906,22 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 		bo = e->bo; boGet(bo); v->gen = e->gen;
 		e->imports++;
 		if (create && !e->layoutSet) {   // the first creator's layout (SURFACE_VRAM: linear)
-			e->modifier = want.modifier; e->pitch = want.pitch; e->cpp = want.cpp; e->width = want.width;
+			const uint64_t recMod = (wantCcs && e->bo->ccsCleared) ? I915_FORMAT_MOD_4_TILED_LNL_CCS
+				: (want.modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS ? I915_FORMAT_MOD_4_TILED : want.modifier);
+			e->modifier = recMod; e->pitch = want.pitch; e->cpp = want.cpp; e->width = want.width;
 			e->height = want.height; e->linPitch = want.linPitch; e->layoutSet = true;
-		} else if (create && v2l && (e->modifier != want.modifier ||
-			(want.modifier != DRM_FORMAT_MOD_LINEAR && (e->pitch != want.pitch || e->cpp != want.cpp || e->width != want.width ||
-			                                             e->height != want.height || e->linPitch != want.linPitch)))) {
-			layoutErr = EBUSY;   // another creator renders it with another layout
+			if (recMod == I915_FORMAT_MOD_4_TILED_LNL_CCS) e->bo->compOnly = true;
+		} else if (create && v2l) {
+			const bool modCompat = (e->modifier == want.modifier) ||
+				(wantCcs && (e->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS || e->modifier == I915_FORMAT_MOD_4_TILED));
+			if (!modCompat ||
+				(e->modifier != DRM_FORMAT_MOD_LINEAR && (e->pitch != want.pitch || e->cpp != want.cpp || e->width != want.width ||
+				                                          e->height != want.height || e->linPitch != want.linPitch))) {
+				layoutErr = EBUSY;   // another creator renders it with another layout
+			}
 		}
 		if (!v2l && e->modifier != DRM_FORMAT_MOD_LINEAR) layoutErr = EBUSY;   // a caller that only reads linear
+		if (e->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS && !c->svCcsCap) layoutErr = EBUSY;   // caller without CCS support
 		if (v2l) {
 			v2l->modifier = e->modifier; v2l->pitch = e->pitch; v2l->cpp = e->cpp; v2l->width = e->width;
 			v2l->height = e->height; v2l->linear_pitch = e->linPitch;
@@ -10886,6 +10934,7 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 	if (v2l && !strncmp(c->name, "WindowServer", sizeof(c->name))) {   // its plugin reads layouts: creators may tile
 		IOLockLock(gClientsLock);
 		gSVLayoutReader = c;
+		if (c->svCcsCap) gSVCcsReader = c;
 		IOLockUnlock(gClientsLock);
 	}
 	IOLockLock(c->lock);
@@ -10909,33 +10958,36 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 }
 // debug.intelxe.surfvram_stats
 int xeSurfVramStats(char *out, size_t len) {
-	uint32_t n = 0, nT4 = 0;
-	uint64_t bytesT4 = 0;
+	uint32_t n = 0, nT4 = 0, nT4Ccs = 0;
+	uint64_t bytesT4 = 0, bytesT4Ccs = 0;
 	if (gSVLock) {
 		IOLockLock(gSVLock);
 		for (SurfVram *e = gSV; e; e = e->next) {
 			n++;
 			if (e->modifier == I915_FORMAT_MOD_4_TILED) { nT4++; bytesT4 += e->bo->size; }
+			else if (e->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS) { nT4++; bytesT4 += e->bo->size; nT4Ccs++; bytesT4Ccs += e->bo->size; }
 		}
 		IOLockUnlock(gSVLock);
 	}
-	int readerPid = 0;   // the WindowServer client that imported with SURFACE_VRAM2 (INTELXE_CAP_SURFACE_VRAM_LAYOUT)
+	int readerPid = 0, ccsReaderPid = 0;   // WindowServer clients that read layouts / Flat-CCS backings
 	if (gClientsLock) {
 		IOLockLock(gClientsLock);
 		if (gSVLayoutReader) readerPid = gSVLayoutReader->pid;
+		if (gSVCcsReader) ccsReaderPid = gSVCcsReader->pid;
 		IOLockUnlock(gClientsLock);
 	}
 	const SVStats &s = gSVSt;
 	const int k = snprintf(out, len, "surfvram %d (budget %d MB): %u backings, %llu MB; adopted %u, refused %u (budget %u); imports %u, "
 		"misses %u; dirty %u (failed %u); page-offs %u, page-ons %u, scan-out page-offs %u, copy failures %u (timeouts %u), %llu us copying\n"
-		"tile4: layout cap %d (VRAM2 reader pid %d); VRAM2 imports %u, layout refusals (EBUSY) %u; live Tile4 backings %u, %llu MB; "
-		"page-offs Tile4 %u / linear %u, page-ons Tile4 %u / linear %u\n"
+		"tile4: layout cap %d (VRAM2 reader pid %d); VRAM2 imports %u, layout refusals (EBUSY) %u; live Tile4 backings %u, %llu MB "
+		"(Flat-CCS %u, %llu MB, knob %d, ccs reader pid %d); page-offs Tile4 %u (CCS %u) / linear %u, page-ons Tile4 %u (CCS %u) / linear %u\n"
 		"demotion: %u marks answered \"demoted\" (CPU-read surfaces the writer now copies out; NMXAccel debug.nmxaccel_sv_demoted); "
 		"CPU locks that waited for GPU writers %u (%llu us, max %llu us, timeouts %u); imports given an existing handle %u\n",
 		gSurfVram, gSurfVramMb, n, gSVBytes >> 20, s.adopts, s.refused, s.budget, s.imports, s.importMiss, s.dirty, s.dirtyFail,
 		s.pageoffs, s.pageons, s.pinPageoffs, s.copyFail, s.copyTimeouts, s.copyUs,
 		gSurfVram >= 2 && readerPid ? 1 : 0, readerPid, s.v2Imports, s.layoutBusy, nT4, bytesT4 >> 20,
-		s.pageoffsT4, s.pageoffs - s.pageoffsT4, s.pageonsT4, s.pageons - s.pageonsT4, s.demotedMarks,
+		nT4Ccs, bytesT4Ccs >> 20, gSurfVramCcs, ccsReaderPid,
+		s.pageoffsT4, s.pageoffsT4Ccs, s.pageoffs - s.pageoffsT4, s.pageonsT4, s.pageonsT4Ccs, s.pageons - s.pageonsT4, s.demotedMarks,
 		gSvCpuWaits, gSvCpuWaitUs, gSvCpuWaitMaxUs, gSvCpuWaitTimeouts, s.sameHandle);
 	if (k < 0 || (size_t)k >= len) return k;
 	// rb7q: the boot-time line (debug.intelxe.surfvram_list has the backings one by one)
@@ -10967,7 +11019,7 @@ int xeSurfVramList(char *out, size_t len) {
 		for (SurfVram *e = gSV; e; e = e->next)
 			lput("sid %u p%u %llu KB%s%s by %s (%d) at %llu ms, refs %u | imports %u, marks ok %u failed %u (last %u) demoted %u | "
 				"page-offs %u page-ons %u copy errors %u, CPU waits %u\n", e->sid, e->plane, e->bo->size >> 10, e->big ? " FULL" : "",
-				e->modifier == I915_FORMAT_MOD_4_TILED ? " T4" : "", e->cname, e->cpid, e->bornMs, e->refs, e->imports, e->dOk,
+				e->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS ? " T4C" : (e->modifier == I915_FORMAT_MOD_4_TILED ? " T4" : ""), e->cname, e->cpid, e->bornMs, e->refs, e->imports, e->dOk,
 				e->dFail, e->lastFailSt, e->dDemoted, e->pOff, e->pOn, e->copyErr, e->waits);
 		IOLockUnlock(gSVLock);
 	}
@@ -11096,6 +11148,58 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 		int err = gDev->up ? surfVramIoctl(c, request, buf) : ENXIO;
 		if (!err && (request & IOC_OUT) && putUser(arg, buf, len)) err = EFAULT;
 		return err;
+	}
+	if (request == DRM_IOCTL_INTELXE_SURFACE_FENCE_WAIT) {
+		const auto *w = reinterpret_cast<const drm_intelxe_surface_fence_wait *>(buf);
+		if (w->surface_id == 0 && w->timeout_ns == 0 && w->flags == INTELXE_SURFACE_FENCE_OPT_IN_SV_CCS) {
+			if (!gDev->up) {
+				IOLockLock(gDevLock);
+				int berr = !gDev->up ? gDev->bringUp() : 0;
+				IOLockUnlock(gDevLock);
+				if (berr) return berr;
+			}
+			if (!gXePlat || xePlatformHasVram(gXePlat) || !gHasFlatCcs || !gSysCcsOk || gSysFlatCcs <= 0)
+				return EOPNOTSUPP;
+			// Lock order: gClientsLock before c->lock (matches xeClientDestroy).
+			// A CCS-capable WindowServer also reads SURFACE_VRAM2 layouts; register both so INTELXE_CAP_SURFACE_VRAM_LAYOUT
+			// is 1 immediately (prevents ANV from downgrading a Tile4 creator to LINEAR after QUERY_SV_CCS returned 0).
+			if (!strncmp(c->name, "WindowServer", sizeof(c->name))) {
+				IOLockLock(gClientsLock);
+				if (!c->dying) { gSVCcsReader = c; gSVLayoutReader = c; }
+				IOLockUnlock(gClientsLock);
+			}
+			IOLockLock(c->lock);
+			if (c->dying) { IOLockUnlock(c->lock); return ENXIO; }
+			c->svCcsCap = true;
+			IOLockUnlock(c->lock);
+			return 0;
+		}
+		if (w->surface_id != 0 && w->flags == INTELXE_SURFACE_FENCE_QUERY_SV_CCS && w->timeout_ns >= 0) {
+			if (!gDev->up || !svInit()) return EOPNOTSUPP;
+			bool found = false, isCcs = false;
+			uint64_t usedBytes = 0;
+			IOLockLock(gSVLock);
+			usedBytes = gSVBytes;
+			for (SurfVram *e = gSV; e; e = e->next) {
+				if (e->sid == w->surface_id && e->plane == 0) {
+					found = true;
+					isCcs = (e->modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS);
+					break;
+				}
+			}
+			IOLockUnlock(gSVLock);
+			if (found) return isCcs ? 0 : EOPNOTSUPP;
+			if (w->timeout_ns == 0) return ENOENT;
+			const bool ccsReady = xeSurfVramCcsAllowed(xePlatformHasVram(gXePlat), gHasFlatCcs, gSysCcsOk, gSysFlatCcs,
+				gSurfVramCcs, c->svCcsCap,
+				gSurfVram >= 2 && *static_cast<XeClientState *volatile *>(&gSVCcsReader) != nullptr &&
+					*static_cast<XeClientState *volatile *>(&gSVLayoutReader) != nullptr);
+			if (!ccsReady) return EOPNOTSUPP;
+			const uint64_t need = ((uint64_t)w->timeout_ns + 0xffffull) & ~0xffffull;
+			const uint64_t budget = (uint64_t)(gSurfVramMb > 0 ? gSurfVramMb : 0) << 20;
+			if (!need || need > budget || usedBytes > budget - need) return EOPNOTSUPP;
+			return 0;
+		}
 	}
 	IOLockLock(c->lock);
 	int err = c->dying ? ENXIO : 0;

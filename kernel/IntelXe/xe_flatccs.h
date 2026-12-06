@@ -44,16 +44,36 @@ static inline bool xeSysBoNeedsCcsClear(bool sysFlatCcsCap, bool biosFlatCcsOn, 
 }
 
 // Linux xe_vm.c xe_vm_bind_ioctl_validate_bo + LNL safety guard:
-//  - non-compressed PAT is always allowed;
+//  - non-compressed PAT is allowed unless the BO is marked compOnly (shared 4_TILED_LNL_CCS backing);
 //  - NO_COMPRESSION BO may never use a compressed PAT;
 //  - on discrete GPUs (hasVram), preserve existing BMG behavior untouched;
 //  - on integrated GPUs (!hasVram, LNL), a compressed PAT requires that the BO's system-memory Flat CCS was cleared
 //    at creation (prevents reading/writing stale hidden CCS metadata when BIOS/knob/self-test disabled Flat CCS).
-static inline bool xeVmBindCompCheck(bool hasVram, bool boVram, bool boNoComp, bool boCcsCleared, bool patComp) {
-	if (!patComp) return true;
+static inline bool xeVmBindCompCheck(bool hasVram, bool boVram, bool boNoComp, bool boCcsCleared, bool patComp,
+	bool boCompOnly = false) {
+	if (!patComp) return !boCompOnly;
 	if (boNoComp) return false;
 	if (hasVram || boVram) return true;
 	return boCcsCleared;
+}
+
+// LNL shared IOSurface Tile4 + Flat-CCS (I915_FORMAT_MOD_4_TILED_LNL_CCS) gating:
+// requires integrated Xe2 (!hasVram), BIOS Flat-CCS enabled, boot self-test passed, both sys_flat_ccs and
+// surfvram_ccs knobs enabled, the requesting client opted in (excludes Vulkan WSI / older NVMTL), and a
+// CCS-capable WindowServer reader registered.
+static inline bool xeSurfVramCcsAllowed(bool hasVram, bool biosFlatCcsOn, bool sysCcsOk, int sysFlatCcs,
+	int surfVramCcs, bool clientCcsCap, bool readerCcsCap) {
+	if (hasVram || !biosFlatCcsOn || !sysCcsOk) return false;
+	if (sysFlatCcs <= 0 || surfVramCcs <= 0) return false;
+	return clientCcsCap && readerCcsCap;
+}
+
+// Xe2 UNIFIED_COMPRESSION_FORMAT (Bspec 63919 / xe2.xml) for XY_BLOCK_COPY_BLT DW14 Destination Compression Format
+// on compressed Tile4 page-on (decompression on page-off is format-independent per Bspec 58797).
+static inline uint32_t xe2UnifiedCompFormat(uint32_t cpp) {
+	if (cpp == 4u) return 2u;   // CMF_R8_G8_B8_A8
+	if (cpp == 8u) return 7u;   // CMF_R16_G16_B16_A16
+	return 0u;
 }
 
 // Linux xe_migrate.c emit_copy_ccs (GRAPHICS_VERx100 >= 2000): emits 5 dwords of XY_CTRL_SURF_COPY_BLT.

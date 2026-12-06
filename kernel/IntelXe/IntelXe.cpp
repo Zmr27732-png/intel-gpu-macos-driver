@@ -364,7 +364,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, g2h, CTLTYPE_STRING | CTLFLAG_RD, nullptr,
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, statsHandler, "A", "interrupt, scheduler and TLB counters");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dispcheck, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, dispCheckHandler, "A",
 	"display buffers read back by CPU, copy engine (raw, decompressed) and CPU after an L2 flush (root)");
-extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSysFlatCcs, gSysFlatCcsAsync, gVcsFlushCcs, gWsHighPrio, gSysPool;
+extern int gSurfVram, gSurfVramMb, gSurfVramWsFull, gSurfVramCcs, gSysFlatCcs, gSysFlatCcsAsync, gVcsFlushCcs, gWsHighPrio, gSysPool;
 uint64_t xeSysPoolDrain();
 int xeSysPoolStats(char *out, size_t len);
 static int sysPoolHandler SYSCTL_HANDLER_ARGS {
@@ -383,6 +383,7 @@ static int surfVramHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram, CTLFLAG_RW, &gSurfVram, 0, "VRAM-shared IOSurfaces: 0 off, 1 apps, 2 apps + WindowServer (gpuperf)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram_mb, CTLFLAG_RW, &gSurfVramMb, 0, "VRAM all shared IOSurface backings together may take, MB");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, surfvram_ccs, CTLFLAG_RW, &gSurfVramCcs, 0, "lnl: 1 = shared Tile4 IOSurfaces use Flat-CCS compression (4_TILED_LNL_CCS), 0 = uncompressed Tile4");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs, CTLFLAG_RW, &gSysFlatCcs, 0, "lnl M4 system-memory flat CCS: 0 off, 1 kernel ready (NVMTL_IGPU_CCS=1), 2 runtime on for all apps");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sys_flat_ccs_async, CTLFLAG_RW, &gSysFlatCcsAsync, 0, "lnl M4: 1 = async multi-slot sysCcsClear (default), 0 = synchronous single-slot");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_flush_ccs, CTLFLAG_RW, &gVcsFlushCcs, 0, "lnl: MI_FLUSH_DW flags on integrated flat-CCS (bit0=media CCS, bit1=BCS CCS, bit2=VCS video cache inval)");
@@ -838,7 +839,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		&sysctl__debug_intelxe_range_inval, &sysctl__debug_intelxe_ctx_policies, &sysctl__debug_intelxe_rc_yield, &sysctl__debug_intelxe_lrc_vram, &sysctl__debug_intelxe_usm,
 		&sysctl__debug_intelxe_job_timeout_ms, &sysctl__debug_intelxe_video, &sysctl__debug_intelxe_media_slpc, &sysctl__debug_intelxe_vcs_single,
 		&sysctl__debug_intelxe_nonpriv, &sysctl__debug_intelxe_direct_idle_us,
-		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_vcs_flush_ccs, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_sys_pool, &sysctl__debug_intelxe_display_irqs,
+		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_ccs, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_sys_flat_ccs, &sysctl__debug_intelxe_sys_flat_ccs_async, &sysctl__debug_intelxe_vcs_flush_ccs, &sysctl__debug_intelxe_ws_high_prio, &sysctl__debug_intelxe_sys_pool, &sysctl__debug_intelxe_display_irqs,
 		&sysctl__debug_intelxe_freq, &sysctl__debug_intelxe_freq_manual, &sysctl__debug_intelxe_slpc_min,
 		&sysctl__debug_intelxe_slpc_max, &sysctl__debug_intelxe_slpc_ignore_eff, &sysctl__debug_intelxe_slpc_strategy,
 		&sysctl__debug_intelxe_slpc_profile, &sysctl__debug_intelxe_gucrc, &sysctl__debug_intelxe_rc6,
@@ -956,6 +957,7 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "-intelxe_nowhitelist", dummy, sizeof(dummy))) gNonpriv = 0;   // rb7p: no NONPRIV slots (as rb7o)
 	if (intelxeBootArg("IntelXe", "-intelxe_unsafe_bindfence", dummy, sizeof(dummy))) gBindTlbFenceUnlock = true;   // rb8cost
 	if (intelxeBootArg("IntelXe", "-intelxe_nosysflatccs", dummy, sizeof(dummy))) gSysFlatCcs = 0;   // lnl M4 kill switch
+	if (intelxeBootArg("IntelXe", "-intelxe_nosurfvramccs", dummy, sizeof(dummy))) gSurfVramCcs = 0;   // lnl shared Flat-CCS kill switch
 	if (!IOService::start(provider) || gDev) return false;
 	// debug.intelxe.surfvram at boot: the personality's IntelXeSurfVramDefault (Info.plist: build.py --surfvram N), then the
 	// boot-arg intelxe_surfvram=N, which wins. Neither: 0 (off), as before. 0-3 as the sysctl takes them.
@@ -967,6 +969,8 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "intelxe_sys_flat_ccs", &sfc, sizeof(sfc)) && sfc >= 0 && sfc <= 2) gSysFlatCcs = sfc;
 	int sfca = 1;
 	if (intelxeBootArg("IntelXe", "intelxe_sys_flat_ccs_async", &sfca, sizeof(sfca))) gSysFlatCcsAsync = sfca ? 1 : 0;
+	int svccs = 1;
+	if (intelxeBootArg("IntelXe", "intelxe_surfvram_ccs", &svccs, sizeof(svccs))) gSurfVramCcs = svccs ? 1 : 0;
 	int wshp = 1;
 	if (intelxeBootArg("IntelXe", "intelxe_ws_high_prio", &wshp, sizeof(wshp))) gWsHighPrio = wshp ? 1 : 0;
 	int sp = 1;
@@ -1144,6 +1148,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_direct_idle_us);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_mb);
+	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_ccs);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs);
 	sysctl_register_oid(&sysctl__debug_intelxe_sys_flat_ccs_async);
 	sysctl_register_oid(&sysctl__debug_intelxe_vcs_flush_ccs);
@@ -1275,6 +1280,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_dump);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_display_irqs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_wsfull);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_ccs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_purge);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_purge_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_evict);

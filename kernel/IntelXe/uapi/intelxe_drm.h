@@ -67,7 +67,15 @@ struct drm_intelxe_surface_fence_import {
 };
 
 /* Wait on the CPU for the fences of surface `surface_id` that `flags` asks for (those present at the call).
- * timeout_ns: absolute, CLOCK_UPTIME_RAW nanoseconds (mach_absolute_time); 0 polls. ETIME on timeout. */
+ * timeout_ns: absolute, CLOCK_UPTIME_RAW nanoseconds (mach_absolute_time); 0 polls. ETIME on timeout.
+ * Handshake when surface_id == 0, timeout_ns == 0, flags == INTELXE_SURFACE_FENCE_OPT_IN_SV_CCS: client opts into
+ * Xe2 integrated shared Flat-CCS (I915_FORMAT_MOD_4_TILED_LNL_CCS) backings on SURFACE_VRAM2. Returns 0 when enabled
+ * on LNL, EOPNOTSUPP otherwise; older kernels reject unknown flags with EINVAL so callers fall back cleanly. */
+#define INTELXE_SURFACE_FENCE_OPT_IN_SV_CCS 0x43435331u
+/* Query on DRM_IOCTL_INTELXE_SURFACE_FENCE_WAIT (surface_id != 0): returns 0 iff surface_id should be imported/created
+ * with compressed PAT 12 (I915_FORMAT_MOD_4_TILED_LNL_CCS), EOPNOTSUPP if uncompressed/linear, ENOENT if absent and
+ * timeout_ns == 0 (reader). For a Tile4 creator, timeout_ns carries the aligned Tile4 byte size (> 0) for budget check. */
+#define INTELXE_SURFACE_FENCE_QUERY_SV_CCS 0x43435332u
 struct drm_intelxe_surface_fence_wait {
 	__u32 surface_id;
 	__u32 flags;
@@ -166,6 +174,9 @@ struct intelxe_status_page {
 #endif
 #ifndef I915_FORMAT_MOD_4_TILED
 #define I915_FORMAT_MOD_4_TILED ((0x01ull << 56) | 9ull)
+#endif
+#ifndef I915_FORMAT_MOD_4_TILED_LNL_CCS
+#define I915_FORMAT_MOD_4_TILED_LNL_CCS ((0x01ull << 56) | 16ull)
 #endif
 struct drm_intelxe_surface_vram2 {
 	__u32 surface_id;

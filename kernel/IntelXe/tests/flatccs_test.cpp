@@ -43,20 +43,49 @@ int main() {
 	// BMG dGPU -> NEVER uses sys flat-CCS clear (sysFlatCcsCap=false, or isVram=true)
 	check(!xeSysBoNeedsCcsClear(false, true, true, true, false, kXeCpuCachingWc), "BMG VRAM skipped");
 
-	// 2. xeVmBindCompCheck: BMG unchanged, LNL requires ccsCleared
+	// 2. xeVmBindCompCheck: BMG unchanged, LNL requires ccsCleared, compOnly requires patComp
 	for (int hasVram = 0; hasVram <= 1; hasVram++)
 		for (int boVram = 0; boVram <= 1; boVram++)
 			for (int noComp = 0; noComp <= 1; noComp++)
 				for (int ccsCleared = 0; ccsCleared <= 1; ccsCleared++)
-					for (int patComp = 0; patComp <= 1; patComp++) {
-						const bool got = xeVmBindCompCheck(hasVram != 0, boVram != 0, noComp != 0, ccsCleared != 0, patComp != 0);
-						bool expect = true;
-						if (patComp) {
-							if (noComp) expect = false;
-							else if (!hasVram && !boVram) expect = (ccsCleared != 0);
+					for (int patComp = 0; patComp <= 1; patComp++)
+						for (int compOnly = 0; compOnly <= 1; compOnly++) {
+							const bool got = xeVmBindCompCheck(hasVram != 0, boVram != 0, noComp != 0, ccsCleared != 0, patComp != 0, compOnly != 0);
+							bool expect = true;
+							if (!patComp) {
+								expect = !compOnly;
+							} else {
+								if (noComp) expect = false;
+								else if (!hasVram && !boVram) expect = (ccsCleared != 0);
+							}
+							check(got == expect, "xeVmBindCompCheck truth table");
 						}
-						check(got == expect, "xeVmBindCompCheck truth table");
-					}
+
+	// 2b. xeSurfVramCcsAllowed: exhaustive combinations (LNL shared Tile4+Flat-CCS)
+	for (int hasVram = 0; hasVram <= 1; hasVram++)
+		for (int bios = 0; bios <= 1; bios++)
+			for (int ok = 0; ok <= 1; ok++)
+				for (int sfc = 0; sfc <= 2; sfc++)
+					for (int svccs = 0; svccs <= 1; svccs++)
+						for (int ccap = 0; ccap <= 1; ccap++)
+							for (int rcap = 0; rcap <= 1; rcap++) {
+								const bool got = xeSurfVramCcsAllowed(hasVram != 0, bios != 0, ok != 0, sfc, svccs, ccap != 0, rcap != 0);
+								const bool expect = !hasVram && bios && ok && sfc > 0 && svccs > 0 && ccap && rcap;
+								check(got == expect, "xeSurfVramCcsAllowed truth table");
+							}
+	// BMG dGPU must never allow shared sys Flat-CCS
+	check(!xeSurfVramCcsAllowed(true, true, true, 2, 1, true, true), "BMG never allows LNL shared CCS");
+	// Vulkan WSI / older NVMTL without client opt-in must never get LNL shared CCS
+	check(!xeSurfVramCcsAllowed(false, true, true, 2, 1, false, true), "non-opt-in client stays uncompressed");
+	// Old WindowServer without CCS reader opt-in must never cause creators to produce LNL_CCS
+	check(!xeSurfVramCcsAllowed(false, true, true, 2, 1, true, false), "no CCS WindowServer reader stays uncompressed");
+	// Valid LNL shared Flat-CCS
+	check(xeSurfVramCcsAllowed(false, true, true, 2, 1, true, true), "LNL shared CCS allowed when all gates pass");
+
+	// 2c. xe2UnifiedCompFormat (Bspec 63919 / xe2.xml UNIFIED_COMPRESSION_FORMAT)
+	check(xe2UnifiedCompFormat(4u) == 2u, "32bpp -> CMF_R8_G8_B8_A8 (2)");
+	check(xe2UnifiedCompFormat(8u) == 7u, "64bpp -> CMF_R16_G16_B16_A16 (7)");
+	check(xe2UnifiedCompFormat(1u) == 0u, "other cpp -> 0");
 
 	// 3. xeEmitCopyCcsXe2: exact Linux xe_migrate.c:1042-1066 dword verification
 	{

@@ -25,7 +25,7 @@
 ### 1. Lunar Lake GPU Core (`IntelXe.kext` — M2, M3, M4)
 - **Integrated Unified-Memory Backend (`-intelxe_allow_lnl`)**: System-memory page tables/LRCs, LMEMBAR stolen DSM manager, 32-entry Xe2 PAT, LNL L3 tuning, `clflushopt` + wired system-BO pool with `movnti` zeroing, and `XeProbe` GSM noise tolerance.
 - **System-Memory Flat-CCS (`intelxe_sys_flat_ccs=2`)**: Boot-time hardware self-test (`XY_CTRL_SURF_COPY_BLT` + `MI_FLUSH_DW_CCS` + PAT 12 round-trip) and async Flat-CCS clearing across 16 rotating VA slots.
-- **Unified-Memory Cross-Process `surfvram` (`intelxe_surfvram=2`)**: Zero-copy shared IOSurface backings in system memory with Tile4 `XY_BLOCK_COPY_BLT` support and WindowServer GuC HIGH-priority promotion.
+- **Unified-Memory Cross-Process `surfvram` + Shared Tile4 Flat-CCS (`intelxe_surfvram=2`, `debug.intelxe.surfvram_ccs=1`)**: Zero-copy shared IOSurface backings in system memory with WindowServer GuC HIGH-priority promotion and **hardware Xe2 Tile4 + Flat-CCS compression** (`I915_FORMAT_MOD_4_TILED_LNL_CCS`, PAT 12, `XY_BLOCK_COPY_BLT` transparent decompress/compress on CPU page-off/page-on, sandbox-safe IOUserClient `OPT_IN_SV_CCS` / `QUERY_SV_CCS` handshake — **no Mesa rebuild required**, **100% `T4C` coverage** across WindowServer, Electron/Chromium, Edge, and Safari; `+28%–43%` effective bandwidth on 6× 4K compositing, `0` pixel errors, runtime `debug.intelxe.surfvram_ccs=0` / boot-arg `-intelxe_nosurfvramccs` kill-switches).
 
 ### 2. Media GT 20.00 Hardware Decode & Encode (`IntelXe.kext` — M5)
 - **VCS0 + HuC `9.4.13` + GSC `cv104.1.0` + Media C6 / Powergating**: Automatic cold-boot loading & dual authentication (GSCCS0 + PXP 4.3), unlocking Media GT **1200 MHz** full clock and hardware **H.264 / HEVC / AV1 / VP9 decode** + **H.264 / HEVC / AV1 encode** via VideoToolbox; enables `VCS0` HCP/MFXVDENC powergating (`POWERGATE_ENABLE=0x1a`) on Media 20.00 (**96–99% Media C6 residency**).
@@ -60,6 +60,7 @@
 | Compute (`clbench` FP32 / `mtl_tests` copy BW) | **1880 GFLOPS** / **128.8 GB/s** |
 | Browser (`Edge` MotionMark 1.3.1) | **1335.81 @ 90 fps** (±1.92%) |
 | Desktop Window Drag (2880×1800 @ 120 Hz OLED) | **~111.4 FPS** (2.43× over unaccelerated `surfvram=0`) |
+| Shared IOSurface Tile4 + Flat-CCS (`4_TILED_LNL_CCS`) | **100% live Tile4 `T4C` coverage** (incl. sandboxed Electron/Edge/Safari); **+28%–43%** 6× 4K compositing BW (`57.9–62.0` vs `43.3–45.2 GB/s`), **0** pixel errors |
 | Video (`vtencq` HEVC VBR HW Encode + Decode) | **108.8 fps** (60/60 ok, 1200 MHz Media GT) |
 | Idle Power (DMC v2.29 + DC6 + PSR1 link-off) | **4.0 W** (`IA 0.4 W / GT 0.0 W`, **54 °C**; down from `8.9–11.7 W`) |
 | Stability (Extended Daily Use) | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
@@ -97,7 +98,7 @@
 
 - **Full S3 System Sleep / Wake**: Display sleep (`pmset displaysleepnow`) works 100%, including OLED backlight restore; full S3 sleep is deferred (Lunar Lake laptops default to S0ix Modern Standby, and `IntelXe::gpuResume()` still needs LNL GSC/HuC/1200 MHz reload + Flat-CCS suspend eviction).
 - **Safari GPU Acceleration & 4K HW Decode (Supported via Optional One-Command SSV Install)**: Because `com.apple.WebKit.GPU` blocks `file-map-executable` under `/Library/GPUBundles`, run `sudo ./safari-ssv/install-safari-ssv.sh --apply` to install the self-contained `NVMTLDriver.bundle` (with `@loader_path` decoder libs) into the system volume snapshot (re-run after macOS OTA updates). Edge/Chrome/Firefox/Electron work out of the box without SSV.
-- **External Type-C Displays & Cross-Process Shared Flat-CCS**: External Type-C DP/HDMI (Xe2_LPD C10/C20 PHY + PICA/FIA full modeset) and shared IOSurface Flat-CCS compression are not yet implemented.
+- **External Type-C Displays**: External Type-C DP/HDMI (Xe2_LPD C10/C20 PHY + PICA/FIA full modeset) is not yet implemented.
 - **CLI `ffmpeg` First-Session VideoToolbox**: Because VideoToolbox copies its registry before loading Metal on the first call, pure CLI tools (`ffmpeg` / VideoProc probes) need a tiny `MTLCreateSystemDefaultDevice()` preload dylib via `DYLD_INSERT_LIBRARIES`. GUI apps (OBS, QuickTime, Edge, IINA) work automatically.
 
 ---

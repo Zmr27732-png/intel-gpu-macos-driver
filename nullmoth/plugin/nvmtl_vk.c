@@ -637,7 +637,11 @@ static VkResult (*panv_surf_wait)(VkDevice, uint32_t, uint32_t, int64_t);
    swapchain image of the Vulkan WSI is read through an image of that layout, never as linear bytes */
 struct nvmtl_anv_surface_vram_req { uint32_t version, surface_id, plane, flags; uint64_t size, size_out; uint32_t gen; int32_t err;
                                     uint64_t modifier; uint32_t pitch, cpp, width, height, linear_pitch, pad; };
-#define NVMTL_MOD_4_TILED ((0x01ull << 56) | 9ull)   /* I915_FORMAT_MOD_4_TILED */
+#define NVMTL_MOD_4_TILED         ((0x01ull << 56) | 9ull)    /* I915_FORMAT_MOD_4_TILED */
+#define NVMTL_MOD_4_TILED_LNL_CCS ((0x01ull << 56) | 16ull)   /* I915_FORMAT_MOD_4_TILED_LNL_CCS */
+#define NVMTL_SF_OPT_IN_SV_CCS    0x43435331u                 /* INTELXE_SURFACE_FENCE_OPT_IN_SV_CCS */
+#define NVMTL_SF_QUERY_SV_CCS     0x43435332u                 /* INTELXE_SURFACE_FENCE_QUERY_SV_CCS */
+static int nvmtl_vk_sv_ccs_on(void);
 static VkResult (*panv_vram_cap)(VkDevice, uint32_t *);
 static VkResult (*panv_vram_stage)(VkDevice, struct nvmtl_anv_surface_vram_req *);
 static VkResult (*panv_surf_dirty)(VkDevice, uint32_t, uint32_t, uint32_t);
@@ -1456,6 +1460,7 @@ static int nvmtl_vk_initialize(void)
 
     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
     g_state = 1;
+    (void)nvmtl_vk_sv_ccs_on();   /* register shared Flat-CCS opt-in early (critical for WindowServer reader cap) */
     nvlog("vk: GPU reset recovery %s", !nvmtl_recover_on() ? "OFF (NVMTL_GPU_RECOVERY=0) - a lost device disables the backend"
           : panv_recover ? "ON - a banned queue is replaced on the same device (nvmtl_anv_device_recover_v1)"
           : "unavailable - the Vulkan driver has no nvmtl_anv_device_recover_v1; a lost device disables the backend");
@@ -3037,23 +3042,73 @@ int nvmtl_vk_accel_surface_wait(void)
     return on == 1;
 }
 static int nvmtl_vk_buffer_vram_type(uint32_t bits);
+/* LNL shared IOSurface Tile4 + Flat-CCS (I915_FORMAT_MOD_4_TILED_LNL_CCS) opt-in handshake with IntelXe.kext.
+   Must not call nvmtl_vk_init() recursively (called at the end of nvmtl_vk_initialize under g_vk_once). */
+static int nvmtl_vk_sv_ccs_on(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    if (g_state != 1 || !g_dev) return 0;
+    const char *e = getenv("NVMTL_SV_CCS");
+    if (e && e[0] == '0') { cached = 0; nvlog("surfvram: shared Flat-CCS off (NVMTL_SV_CCS=0)"); return 0; }
+    /* Do NOT gate on nvmtl_igpu_ccs_on() (which polls debug.intelxe.sys_flat_ccs via sysctlbyname):
+       Seatbelt-sandboxed GPU processes (Chromium/Electron/Edge GPU Helper, Safari com.apple.WebKit.GPU)
+       get EPERM on debug.* sysctls. The IntelXe IOUserClient handshake (OPT_IN_SV_CCS + QUERY_SV_CCS)
+       works inside every sandbox and enforces sys_flat_ccs >= 2 && surfvram_ccs > 0 in the kernel. */
+    if (!g_integrated || nvmtl_vk_vendor() != 0x8086 || !panv_surf_wait) {
+        cached = 0;
+        return 0;
+    }
+    const VkResult r = panv_surf_wait(g_dev, 0, NVMTL_SF_OPT_IN_SV_CCS, 0);
+    cached = (r == VK_SUCCESS) ? 1 : 0;
+    nvlog("surfvram: shared Tile4+Flat-CCS %s (handshake VkResult %d)", cached ? "ON" : "off", (int)r);
+    return cached;
+}
+/* First DEVICE_LOCAL memory type excluded from g_linear_types (ANV's Xe2 Flat-CCS compressed type, mt[0] on LNL). */
+static int nvmtl_vk_comp_vram_type(uint32_t all)
+{
+    if (!g_integrated || !g_linear_types) return -1;
+    const uint32_t comp_bits = all & ~g_linear_types;
+    for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++) {
+        if ((comp_bits & (1u << i)) &&
+            (g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            return (int)i;
+    }
+    return -1;
+}
 /* B580/LNL: the surface's VRAM/shared backing through Mesa's staged import (create: this process will write the surface
    and makes the backing if it has none; otherwise only an existing backing is imported). When want_tile4 != 0 on a
    creator with 4-byte pixels, asks Mesa 0083 (NVMTL_ANV_SURFACE_VRAM_WANT_TILE4 = 1<<8) for an I915_FORMAT_MOD_4_TILED
-   backing when the compositor reads layouts (INTELXE_CAP_SURFACE_VRAM_LAYOUT = 1); falls back cleanly to linear if
-   refused or unsupported. */
+   backing when the compositor reads layouts (INTELXE_CAP_SURFACE_VRAM_LAYOUT = 1); on LNL with shared Flat-CCS enabled,
+   the kernel upgrades eligible Tile4 backings to I915_FORMAT_MOD_4_TILED_LNL_CCS and binds them with compressed PAT 12.
+   Falls back cleanly to uncompressed Tile4 or linear if refused or unsupported. */
 static int nvmtl_vk_surface_vram_anv(uint32_t surfaceID, uint32_t plane, size_t need, int create, int want_tile4,
                                      uint32_t w, uint32_t h, uint32_t cpp, uint32_t lin_pitch,
                                      nvk_buffer *out, nvmtl_vram_layout *lay)
 {
     const uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
     (void)nvmtl_vk_buffer_vram_type(all);   /* fills g_linear_types */
-    const int mt = memtype(g_linear_types ? g_linear_types : all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt < 0) return -1;
+    const int mt_lin = memtype(g_linear_types ? g_linear_types : all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt_lin < 0) return -1;
+    const int mt_comp = (lay && nvmtl_vk_sv_ccs_on()) ? nvmtl_vk_comp_vram_type(all) : -1;
     const size_t orig_need = need;
     int try_t4 = (create && want_tile4 && lay && cpp == 4u && w >= 64u && h >= 64u &&
                   w <= 16384u && h <= 16384u && lin_pitch >= w * 4u);
-retry_linear:;
+    /* Pre-query IntelXe.kext BEFORE vkAllocateMemory so ANV's DRM_IOCTL_XE_VM_BIND NEVER sees a PAT mismatch
+       (upstream ANV xe_vm_bind_op calls anv_device_set_lost() on any VM_BIND EINVAL!).
+       Passes 0 for readers/non-Tile4 callers (checks existing backing only), or aligned Tile4 byte size for Tile4 creators. */
+    int use_ccs = 0;
+    if (mt_comp >= 0 && panv_surf_wait) {
+        int64_t qsz = 0;
+        if (try_t4) {
+            const uint32_t tpitch = (w * 4u + 127u) & ~127u;
+            const uint64_t tneed = (uint64_t)tpitch * (((uint64_t)h + 31u) & ~31ull);
+            qsz = (int64_t)(tneed > orig_need ? tneed : orig_need);
+        }
+        if (panv_surf_wait(g_dev, surfaceID, NVMTL_SF_QUERY_SV_CCS, qsz) == VK_SUCCESS)
+            use_ccs = 1;
+    }
+retry_import:;
     size_t alloc_need = orig_need;
     uint32_t qflags = create ? 1u : 0u;
     if (try_t4) {
@@ -3066,7 +3121,8 @@ retry_linear:;
     struct nvmtl_anv_surface_vram_req q = { lay ? 2u : 1u, surfaceID, plane, qflags, (uint64_t)alloc_need, 0, 0, -1,
                                             0, 0, try_t4 ? cpp : 0u, try_t4 ? w : 0u, try_t4 ? h : 0u,
                                             try_t4 ? lin_pitch : 0u, 0 };
-    if (lay && panv_vram_stage(g_dev, &q) != VK_SUCCESS) { q.version = 1; q.flags = create ? 1u : 0u; try_t4 = 0; alloc_need = orig_need; }
+    if (lay && panv_vram_stage(g_dev, &q) != VK_SUCCESS) { q.version = 1; q.flags = create ? 1u : 0u; try_t4 = 0; use_ccs = 0; alloc_need = orig_need; }
+    const int mt = use_ccs ? mt_comp : mt_lin;
     VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                                     nvmtl_devnull_fd(O_RDONLY | O_CLOEXEC) };
     if (imp.fd < 0) { panv_vram_stage(g_dev, NULL); return -1; }
@@ -3078,9 +3134,21 @@ retry_linear:;
     if (vr != VK_SUCCESS) {
         close(imp.fd);
         /* If Mesa/kernel fell back to linear while we asked for the larger Tile4 size, retry once at linear size */
-        if (try_t4 && q.err == ENOSPC && alloc_need > orig_need) { try_t4 = 0; goto retry_linear; }
+        if ((try_t4 || use_ccs) && q.err == ENOSPC && alloc_need > orig_need) { try_t4 = 0; use_ccs = 0; goto retry_import; }
         static unsigned n; if ((q.err != ENOENT && n++ < 8) || n % 1000 == 0)
             nvlog("item 7 (B580): surface %u %s refused (%d, errno %d) - private image + copies", surfaceID, create ? "VRAM backing" : "import", (int)vr, q.err);
+        return -1;
+    }
+    /* Defensive: if SAME_HANDLE hit an already-cached uncompressed/linear BO while we requested mt_comp, re-import
+       with mt_lin so VkDeviceMemory::type matches the uncompressed backing; never bind CCS modifier to linear memory. */
+    if (use_ccs && q.modifier != NVMTL_MOD_4_TILED_LNL_CCS) {
+        pvkFreeMemory(g_dev, m, NULL);
+        use_ccs = 0;
+        goto retry_import;
+    }
+    if (!use_ccs && q.modifier == NVMTL_MOD_4_TILED_LNL_CCS) {
+        pvkFreeMemory(g_dev, m, NULL);
+        if (mt_comp >= 0) { use_ccs = 1; goto retry_import; }
         return -1;
     }
     need = alloc_need;
@@ -3105,6 +3173,7 @@ retry_linear:;
             imp.fd = nvmtl_devnull_fd(O_RDONLY | O_CLOEXEC);
             if (imp.fd < 0) return -1;
             mai.allocationSize = tsz;
+            mai.memoryTypeIndex = (uint32_t)mt;
             panv_vram_stage(g_dev, &q);
             vr = pvkAllocateMemory(g_dev, &mai, NULL, &m);
             panv_vram_stage(g_dev, NULL);
@@ -3115,8 +3184,9 @@ retry_linear:;
                 return -1;
             }
             static unsigned nr; if (nr++ < 8 || nr % 1000 == 0)
-                nvlog("item 7 (B580): surface %u: Tile4 backing imported at %llu B (pitch %u x %u rows; linear need %llu)",
-                      surfaceID, (unsigned long long)tsz, q.pitch, (q.height + 31u) & ~31u, (unsigned long long)lin);
+                nvlog("item 7 (B580): surface %u: %s backing imported at %llu B (pitch %u x %u rows; linear need %llu)",
+                      surfaceID, q.modifier == NVMTL_MOD_4_TILED_LNL_CCS ? "Tile4+CCS" : "Tile4",
+                      (unsigned long long)tsz, q.pitch, (q.height + 31u) & ~31u, (unsigned long long)lin);
         }
     }
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
@@ -3135,8 +3205,9 @@ retry_linear:;
         if (q.version >= 2 && q.modifier) {
             lay->modifier = q.modifier; lay->pitch = q.pitch; lay->cpp = q.cpp; lay->width = q.width; lay->height = q.height;
             static unsigned t; if (t++ < 8 || t % 1000 == 0)
-                nvlog("item 7 (B580): surface %u's backing is Tile4 (%ux%u, cpp %u, pitch %u): read through a Tile4 image",
-                      surfaceID, q.width, q.height, q.cpp, q.pitch);
+                nvlog("item 7 (B580): surface %u's backing is %s (%ux%u, cpp %u, pitch %u): read through a %s image",
+                      surfaceID, q.modifier == NVMTL_MOD_4_TILED_LNL_CCS ? "Tile4+CCS" : "Tile4",
+                      q.width, q.height, q.cpp, q.pitch, q.modifier == NVMTL_MOD_4_TILED_LNL_CCS ? "Tile4+CCS" : "Tile4");
         }
     }
     static unsigned k; if (k++ < 8 || k % 1000 == 0)
@@ -12199,8 +12270,16 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     /* The image must accept the memory type the buffer actually lives in. Requiring every type (NVK's linear images
        accept all) refused every buffer texture on ANV/Xe2, whose images leave out the compressed and protected types;
        newTiledTextureWithDescriptor: then handed CoreAnimation a one-time COPY of the app's pages, and WindowServer kept
-       drawing that copy after the app redrew its backing store in place (stale text fields, 2026-10-28). */
-    const int typeok = b->mtype1 ? (int)((mr.memoryTypeBits >> (b->mtype1 - 1)) & 1u) : (mr.memoryTypeBits & all) == all;
+       drawing that copy after the app redrew its backing store in place (stale text fields, 2026-10-28).
+       For I915_FORMAT_MOD_4_TILED_LNL_CCS on Xe2 iGPU, ANV intentionally omits the compressed type from mr.memoryTypeBits
+       (anv_image.c:2726) to match uncompressed modifiers, while binding compressed memory (mt[0], !g_linear_types) works
+       directly (anv_image.c:3325 checks bo->alloc_flags & ANV_BO_ALLOC_COMPRESSED). Require that compressed type! */
+    const int ccs_mod = (modifier == NVMTL_MOD_4_TILED_LNL_CCS);
+    const int typeok = ccs_mod
+        ? (g_integrated && b->mtype1 && b->mtype1 <= g_memp.memoryTypeCount &&
+           (g_memp.memoryTypes[b->mtype1 - 1].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+           !(g_linear_types & (1u << (b->mtype1 - 1))))
+        : (b->mtype1 ? (int)((mr.memoryTypeBits >> (b->mtype1 - 1)) & 1u) : (mr.memoryTypeBits & all) == all);
     const char *why = !typeok ? "memory types" : (mr.alignment && at % mr.alignment) ? "alignment" : NULL;
     if (why) {
         nvlog("buffer texture: refused on %s - image types 0x%x of 0x%x, bind at %zu (buffer %zu + %zu) vs alignment %llu",
@@ -12217,7 +12296,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(buffer texture)");
 
     nvlog("buffer texture: %ux%u VkFormat %u pitch %zu bound at %zu (%s, align %llu, size %llu, storage %d, render %d, view formats 0x%x)", w, h, vkfmt, row_pitch, at,
-          tiled ? "DRM Tile4" : g_linmod ? "DRM linear" : "LINEAR", (unsigned long long)mr.alignment, (unsigned long long)mr.size, storage, render, out->vfl);
+          ccs_mod ? "DRM Tile4+CCS" : tiled ? "DRM Tile4" : g_linmod ? "DRM linear" : "LINEAR", (unsigned long long)mr.alignment, (unsigned long long)mr.size, storage, render, out->vfl);
     return 0;
 }
 
