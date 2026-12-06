@@ -9407,6 +9407,7 @@ static void pmAdd(XeBo *bo) {
 // MEM_COPY of each saved BO between its VRAM (identity map) and its backup (kSysVa + its offset in the window), toSys:
 // VRAM -> backup. The backups are mapped for the duration (the next job of the migrate queue invalidates its TLB).
 static int pmCopyAll(bool toSys) {
+	if (!gPmN) return 0;   // integrated GPUs (LNL) have no VRAM BOs to evict/restore
 	if (!gMigQ || !gMigVm) return ENXIO;
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};

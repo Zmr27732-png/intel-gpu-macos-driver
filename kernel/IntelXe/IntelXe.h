@@ -109,7 +109,7 @@ private:
 	uint32_t mVdbox {0}, mVebox {0};   // enabled physical instances (GT_VEBOX_VDBOX_DISABLE on the media GT)
 	bool mCtOn {false};
 public:
-	void mediaDown() { mCtOn = mHucOn = mSlpcOn = mGscCtxReg = false; }   // after suspend: reloaded by mediaUp on next use
+	void mediaDown() { mCtOn = mHucOn = mSlpcOn = mGscCtxReg = mGscOn = mHucGscOn = false; }   // after suspend: reloaded by mediaUp / gpuResume
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
