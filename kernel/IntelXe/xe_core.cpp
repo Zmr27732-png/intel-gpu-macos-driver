@@ -1802,6 +1802,13 @@ int IntelXe::powerReport() {
 	say("RC_CONTROL 0x%08x RC_STATE 0x%08x RC_IDLE_HYSTERSIS 0x%08x POWERGATE_ENABLE 0x%08x; sysctls gucrc %d rc6 %d\n",
 		rd(0xa090), rd(0xa094), rd(0xa0ac), rd(0xa210), gGucRc, gRc6Ctl);
 	forcewake(false);
+	const uint32_t mwp1 = rd(MEDIA_GT_GSI_OFFSET + 0xc60);
+	uint32_t mpg = 0;
+	if (forcewake(true, MEDIA_GT_GSI_OFFSET)) {
+		mpg = rd(MEDIA_GT_GSI_OFFSET + 0xa210);
+		forcewake(false, MEDIA_GT_GSI_OFFSET);
+	}
+	say("media GT C-state %u (WP1 0x%08x), media POWERGATE_ENABLE 0x%08x\n", mwp1 >> 9 & 0xf, mwp1, mpg);
 	return 0;
 }
 

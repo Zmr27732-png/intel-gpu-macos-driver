@@ -28,7 +28,7 @@
 - **Unified-Memory Cross-Process `surfvram` (`intelxe_surfvram=2`)**: Zero-copy shared IOSurface backings in system memory with Tile4 `XY_BLOCK_COPY_BLT` support and WindowServer GuC HIGH-priority promotion.
 
 ### 2. Media GT 20.00 Hardware Decode & Encode (`IntelXe.kext` — M5)
-- **VCS0 + HuC `9.4.13` + GSC `cv104.1.0`**: Automatic cold-boot loading & dual authentication (GSCCS0 + PXP 4.3), unlocking Media GT **1200 MHz** full clock and hardware **H.264 / HEVC / AV1 / VP9 decode** + **H.264 / HEVC / AV1 encode** via VideoToolbox.
+- **VCS0 + HuC `9.4.13` + GSC `cv104.1.0` + Media C6 / Powergating**: Automatic cold-boot loading & dual authentication (GSCCS0 + PXP 4.3), unlocking Media GT **1200 MHz** full clock and hardware **H.264 / HEVC / AV1 / VP9 decode** + **H.264 / HEVC / AV1 encode** via VideoToolbox; enables `VCS0` HCP/MFXVDENC powergating (`POWERGATE_ENABLE=0x1a`) on Media 20.00 (**96–99% Media C6 residency**).
 - **Zero-Artifact Video (`vcs_flush_ccs=7`, `SCRATCH3_LBCF=0x20000`)**: Eliminates bottom-edge Flat-CCS sparkles in hardware-decoded video streams.
 - **Measured**: `vtencq` HEVC VBR HW encode + decode at **`108.8 fps`** (60/60 bit-exact); smooth 4K60 AVC/AV1 playback in Edge/Chrome.
 
@@ -36,6 +36,7 @@
 - **Zero-Copy Page Flips & HiDPI**: Adopts BIOS GOP framebuffer, Xe2_LPD AUX EDID (`0x16fa10` + PICA power well), DSC 60/120 Hz LRR, 16:10 HiDPI scaling (`intelxefb_hidpi=1`), and 10-bit hardware Pipe Gamma (`nmxgamma=1`).
 - **Hardware Cursor Plane**: Native Display 20.00 hardware cursor plane (eliminates software cursor overhead).
 - **Native macOS OLED/LCD Backlight (`x^2.2` Gamma Curve)**: eDP DPCD AUX brightness control with a pure-integer 65-entry `x^2.2` perceptual LUT (`debug.intelxefb_bl_gamma=1`, runtime A/B toggle) and redundant AUX write skipping (`2082` host tests passing).
+- **Display 20.00 Power Saving (`xe2lpd_dmc.bin v2.29` + DC6 + eDP PSR1 + Dynamic Idle VBLANK Masking)**: Embeds `xe2lpd_dmc.bin`, powers down unused UEFI-lit power wells (`PW_D/PW_C/PW_B/PW_2`, `CTL2: 0xfc0f -> 0x0c03`), and enables **DC6** (`debug.intelxefb_dc=2`) + **eDP PSR1 link-off** (`debug.intelxefb_psr=2`) + dynamic idle `PIPE_VBLANK` masking by default (`-intelxefb_nodmc` / `-intelxefb_nopsr` kill-switches); cuts static desktop package power from **`8.9–11.7 W`** down to **`4.0 W`** (`GT 0.0 W`, `54 °C`, 847 DC5/DC6 cycles over 1h soak, 0 errors).
 
 ### 4. `NVMTLDriver` Unified-Memory, Anti-Flicker & UI Animation Optimizations
 - **Multi-Window Anti-Flicker (`nvmtl_isync_list`)**: Removes the 8-surface implicit IOSurface fence cap per command buffer (64 inline slots + dynamic overflow), fixing Electron/Chromium background flicker under `surfvram=2`.
@@ -60,6 +61,7 @@
 | Browser (`Edge` MotionMark 1.3.1) | **1335.81 @ 90 fps** (±1.92%) |
 | Desktop Window Drag (2880×1800 @ 120 Hz OLED) | **~111.4 FPS** (2.43× over unaccelerated `surfvram=0`) |
 | Video (`vtencq` HEVC VBR HW Encode + Decode) | **108.8 fps** (60/60 ok, 1200 MHz Media GT) |
+| Idle Power (DMC v2.29 + DC6 + PSR1 link-off) | **4.0 W** (`IA 0.4 W / GT 0.0 W`, **54 °C**; down from `8.9–11.7 W`) |
 | Stability (Extended Daily Use) | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
 
 ---
@@ -95,7 +97,7 @@
 
 - **Full S3 System Sleep / Wake**: Display sleep (`pmset displaysleepnow`) works 100%, including OLED backlight restore; full S3 sleep is deferred (Lunar Lake laptops default to S0ix Modern Standby, and `IntelXe::gpuResume()` still needs LNL GSC/HuC/1200 MHz reload + Flat-CCS suspend eviction).
 - **Safari GPU Acceleration & 4K HW Decode (Supported via Optional One-Command SSV Install)**: Because `com.apple.WebKit.GPU` blocks `file-map-executable` under `/Library/GPUBundles`, run `sudo ./safari-ssv/install-safari-ssv.sh --apply` to install the self-contained `NVMTLDriver.bundle` (with `@loader_path` decoder libs) into the system volume snapshot (re-run after macOS OTA updates). Edge/Chrome/Firefox/Electron work out of the box without SSV.
-- **External Type-C Displays & DMC/DC/PSR/Media C6 Power Saving**: Not yet implemented.
+- **External Type-C Displays & Cross-Process Shared Flat-CCS**: External Type-C DP/HDMI (Xe2_LPD C10/C20 PHY + PICA/FIA full modeset) and shared IOSurface Flat-CCS compression are not yet implemented.
 - **CLI `ffmpeg` First-Session VideoToolbox**: Because VideoToolbox copies its registry before loading Metal on the first call, pure CLI tools (`ffmpeg` / VideoProc probes) need a tiny `MTLCreateSystemDefaultDevice()` preload dylib via `DYLD_INSERT_LIBRARIES`. GUI apps (OBS, QuickTime, Edge, IINA) work automatically.
 
 ---

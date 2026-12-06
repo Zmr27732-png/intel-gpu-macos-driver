@@ -84,6 +84,31 @@ jobs:
           fetch_lnl_media lnl_huc.bin   320e765cbe42b0f5f95333794a6a00a4e67246d6ad8393b59b64efdc3506cfe9
           fetch_lnl_media lnl_gsc_1.bin b9a28846de2df43e8464cb783f965efe3a20df54da26392576583a4e0f4bbef1
 
+          fetch_lnl_dmc() {
+            local name="xe2lpd_dmc.bin" want="eb6f1283f714b9a8af3492802d1478e774e7795e09d75b56865ddaca3ae07abc" ref="20261019" dst="firmware/xe2lpd_dmc.bin"
+            if [ -f "$dst" ] && [ "$(shasum -a 256 "$dst" | awk '{print $1}')" = "$want" ]; then
+              echo "ok      $name"
+              return 0
+            fi
+            for url in \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$ref/i915/$name" \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/i915/$name?h=$ref"; do
+              if curl -fsSL -o "$dst.part" "$url"; then
+                got="$(shasum -a 256 "$dst.part" | awk '{print $1}')"
+                if [ "$got" = "$want" ]; then
+                  mv "$dst.part" "$dst"
+                  echo "fetched $name ($url)"
+                  return 0
+                fi
+                echo "sha256 mismatch for $name from $url: $got" >&2
+              fi
+              rm -f "$dst.part"
+            done
+            echo "could not fetch $name with sha256 $want" >&2
+            return 1
+          }
+          fetch_lnl_dmc
+
       - name: Run parity check and all 9 host unit tests
         run: |
           set -euo pipefail
@@ -97,6 +122,7 @@ jobs:
             c++ -std=c++17 -Wall -Wextra -I. -o /tmp/probe_css_test tests/probe_css_test.cpp && /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
           )
           c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/backlight_test.cpp -o /tmp/backlight_test && /tmp/backlight_test
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/dmc_test.cpp -o /tmp/dmc_test && /tmp/dmc_test firmware/xe2lpd_dmc.bin
           cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/svpark_test.c -o /tmp/svpark_test && /tmp/svpark_test
           cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/isync_test.c -o /tmp/isync_test && /tmp/isync_test
           cc -std=c11 -O2 -Wall -Wextra -Werror nullmoth/plugin/tests/fetchorder_test.c -o /tmp/fetchorder_test -lm && /tmp/fetchorder_test

@@ -3812,11 +3812,12 @@ int IntelXe::mediaGucLoad() {
 		xeTlbWordPublish();   // tlbinring: the media GuC counts again (xeTlbDoneBoth)
 		mediaPcStart();   // xe_uc_load_hw: xe_guc_pc_start, xe_guc_rc_enable, then xe_huc_auth(XE_HUC_AUTH_VIA_GUC)
 		// xe_gt_idle_enable_pg for the media GT: MEDIA_POWERGATE_ENABLE, and VDN_HCP/VDN_MFXVDENC_POWERGATE_ENABLE for each
-		// VCS except VCS0 and VCS2 (Wa_14020316580, media 13.01)
+		// VCS; Wa_14020316580 (skip VCS0 and VCS2) applies to media 13.01 only, not Xe2_LPM media 20.00 (LNL).
 		{
+			const bool skip02 = !gXePlat || gXePlat->mediaVerx100 < 2000;
 			uint32_t pg = 1u << 1;
 			for (uint32_t i = 0; i < 8; i++)
-				if ((mVdbox >> i & 1) && i != 0 && i != 2) pg |= 1u << (3 + 2 * i) | 1u << (4 + 2 * i);
+				if ((mVdbox >> i & 1) && (!skip02 || (i != 0 && i != 2))) pg |= 1u << (3 + 2 * i) | 1u << (4 + 2 * i);
 			wr(M + 0xa210, pg);
 			say("media POWERGATE_ENABLE 0x%08x\n", rd(M + 0xa210));
 		}

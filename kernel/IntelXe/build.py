@@ -154,6 +154,18 @@ def main():
  fblibs={x:'10.0.0' for x in ['com.apple.kpi.bsd','com.apple.kpi.iokit','com.apple.kpi.libkern','com.apple.kpi.mach']}
  fblibs.update({'com.apple.iokit.IOPCIFamily':'1.1','com.apple.iokit.IOGraphicsFamily':'1.0.0'})
  if a.only in (None,'IntelXeFB'):
+  # Optional Lunar Lake Display 20.00 DMC firmware (xe2lpd_dmc.bin): built in when present in --firmware.
+  dmc_src=a.firmware.resolve()/'xe2lpd_dmc.bin'
+  if dmc_src.is_file():
+   fw=dmc_src.read_bytes();h=hashlib.sha256(fw).hexdigest()
+   print(f'LNL display firmware xe2lpd_dmc.bin: {len(fw)} bytes, sha256 {h[:16]}...')
+   (objdir/'lnl_dmc_fw.inc').write_text(
+    'static const uint8_t kXe2LpdDmcFw[] __attribute__((aligned(16))) = {\n'+
+    '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+
+    f'\n}};\nstatic const uint32_t kXe2LpdDmcFwSize = {len(fw)};\nstatic const char kXe2LpdDmcFwName[] = "xe2lpd_dmc.bin";\n')
+  else:
+   (objdir/'lnl_dmc_fw.inc').write_text(
+    'static const uint8_t *const kXe2LpdDmcFw = nullptr;\nstatic const uint32_t kXe2LpdDmcFwSize = 0;\nstatic const char kXe2LpdDmcFwName[] = "";\n')
   # IOPropertyMatch IntelXeReady: on macOS 26 the card can drop off the bus in the first seconds of boot; IntelXe.kext sets
   # IntelXeReady on the PCI device and re-registers it once bring-up succeeded, so the framebuffer matches only then.
   kext('IntelXeFB','io.github.yusufklncc.IntelXeFB',[FBDIR/'IntelXeFB.cpp',FBDIR/'IntelXeLink.cpp',FBDIR/'IntelXeEdid.cpp'],fblibs,

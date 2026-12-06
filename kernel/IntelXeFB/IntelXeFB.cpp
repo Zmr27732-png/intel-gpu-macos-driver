@@ -36,6 +36,8 @@
 #include "IntelXeDisplayPlan.h"
 #include "IntelXeCursorPlan.h"
 #include "IntelXeBacklight.h"
+#include "IntelXeDmc.h"
+#include "lnl_dmc_fw.inc"
 #include "../IntelXe/uapi/intelxe_bootargs.h"   // the boot-arg names before the rename, for one release
 #include "../IntelXe/uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXe.kext and the host test)
 
@@ -498,6 +500,54 @@ public:
 	void blSyncDisplay() { if (fBlHandler) fBlHandler->doUpdate(); }
 	int blInfo(char *buf, size_t len);
 private:
+	// Xe2_LPD (Lunar Lake Display 20.00) DMC firmware, unused power wells, DC5/DC6, and eDP PSR1 (IntelXeDmc.h).
+	// Discrete BMG leaves fDmcLoaded == false and never touches these paths. Off via boot-arg -intelxefb_nodmc.
+	bool fDmcAllowed = true, fDmcLoaded = false, fPsrCapable = false;
+	volatile bool fVblMasked = false;
+	uint32_t fDmcVer = 0, fDmcWrites = 0, fPwClearedMask = 0;
+	int fDcState = 0;          // 0=off, 1=DC5, 2=DC6
+	int fPsrMode = 0;          // 0=off, 1=PSR1 link-standby, 2=PSR1 link-off
+	int fPsrBeforeBlank = 0;
+	uint8_t fDpcdMaxLane = 0, fDpcdAlpmCap = 0, fDpcdPsrSupp = 0, fDpcdPsrCaps = 0;
+	void dmcInit();
+	int dcSetLocked(int state);
+	void psrDisableLocked();
+	bool anyVblClient() const {
+		for (int i = 0; i < kVblSlots; i++) if (fVbl[i].proc && fVblOn[i]) return true;
+		return false;
+	}
+	void vblIrqSyncLocked() {
+		if (!fIsLnl || fPipe != 0 || !fRegs || !fIrqOn) return;
+		// Dynamically mask PIPE_VBLANK when idle and DC/PSR or blanking is active:
+		// leaving PIPE_VBLANK unmasked in IMR+IER hardware-blocks PSR1 entry (PIPE_MISC[20]) and DC5/DC6.
+		const bool allowMask = !fVrrOn && (fBlanked || fDcState > 0 || fPsrMode > 0);
+		const bool want = !allowMask || (!fBlanked && (fPend.on || anyVblClient()));
+		if (want && fVblMasked) {
+			wr(DE_PIPE_IIR(fPipe), PIPE_VBLANK);
+			wr(DE_PIPE_IMR(fPipe), rd(DE_PIPE_IMR(fPipe)) & ~PIPE_VBLANK);
+			fVblMasked = false;
+		} else if (!want && !fVblMasked) {
+			wr(DE_PIPE_IMR(fPipe), rd(DE_PIPE_IMR(fPipe)) | PIPE_VBLANK);
+			fVblMasked = true;
+		}
+	}
+	void vblIrqSync(bool kickTimer = false) {
+		if (!fFlipLock) return;
+		bool unmasked = false;
+		IOSimpleLockLock(fFlipLock);
+		const bool was = fVblMasked;
+		vblIrqSyncLocked();
+		unmasked = was && !fVblMasked;
+		IOSimpleLockUnlock(fFlipLock);
+		if ((unmasked || kickTimer) && fVblTimer && !fStopping) thread_call_enter(fVblTimer);
+	}
+public:
+	int dcState() const { return fDcState; }
+	int psrState() const { return fPsrMode; }
+	int dcSet(int state);
+	int psrSet(int mode);
+	int dmcInfo(char *buf, size_t len);
+private:
 	int fSlotsOwned = 0, fCurOwned = 0;   // ggttReserve's answers for the slot window and the cursor window
 	// Boot guard (replaces the LaunchDaemon's marker file /var/db/intelxefb.attempt): NVRAM intelxe-guard holds the stage this
 	// boot reached and has not proven yet ("fb<n>" framebuffer only, "accel" once NMXAccel armed the display pipe). It
@@ -863,6 +913,14 @@ private:
 		if (fPipe < 0 || !fRegs || off == fBlanked) return;
 		if (!off && fDpmsDown) { dpmsWake(); return; }
 		dispLock();
+		int restorePsr = 0;
+		if (off && fPsrMode > 0) {
+			fPsrBeforeBlank = fPsrMode;
+			psrDisableLocked();
+		} else if (!off && fPsrBeforeBlank > 0) {
+			restorePsr = fPsrBeforeBlank;
+			fPsrBeforeBlank = 0;
+		}
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
 		wr(PLANE_CTL(fPipe), off ? ctl & ~kEnable : ctl | kEnable);
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
@@ -875,6 +933,8 @@ private:
 			else blRestoreLocked("wake");
 		}
 		dispUnlock();
+		vblIrqSync(!off);
+		if (restorePsr > 0) (void)psrSet(restorePsr);
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
@@ -1007,6 +1067,14 @@ private:
 		IntelXeFramebuffer *me = (IntelXeFramebuffer *)p0;
 		if (me->fStopping) return;
 		if (me->fVrrOn) { me->vblFireVrr(); return; }
+		// Avoid polling Pipe A MMIO (which exits DC5/DC6) while display is blanked or VBLANK is dynamically masked.
+		if (me->fIsLnl && !me->fPend.on) {
+			if (me->fBlanked || me->fVblMasked) {
+				uint64_t d; nanoseconds_to_absolutetime(250000000ull, &d);
+				me->rearm(mach_absolute_time() + d, true);
+				return;
+			}
+		}
 		uint32_t frame = me->rd(FRMCOUNT(me->fPipe));
 		me->irqWatch(frame != me->fLastFrame);
 		if (!me->fVblLocked || frame != me->fLastFrame) {
@@ -1037,7 +1105,7 @@ private:
 			if (fPend.aborted) st = -2;
 			else if (surfLive() == fPend.ggtt) st = 0;
 			else if (mach_absolute_time() - fPend.t0 > fPend100ms) st = -1;
-			if (st <= 0) { p = fPend; fPend = {}; }
+			if (st <= 0) { p = fPend; fPend = {}; vblIrqSyncLocked(); }
 		}
 		IOSimpleLockUnlock(fFlipLock);
 		if (st > 0 || !p.done) return;
@@ -1293,6 +1361,8 @@ public:
 			return kIOReturnNoMemory;
 		}
 		dispLock();
+		const int savedPsr = fPsrMode;
+		if (savedPsr > 0) psrDisableLocked();
 		// timings change with VRR off (Linux: intel_vrr_disable before an M/N or LRR update); applyVrrLocked decides after
 		if (fVrrOn && (pclk != fPclkCur || vt != fModeVT || ext != fVrrModeExt)) vrrDisableLocked("mode change");
 		if (pclk != fPclkCur) programPixelClock(pclk);
@@ -1306,8 +1376,9 @@ public:
 		fVrrModeExt = ext; fVrrModeWants = ext != 0;
 		applyVrrLocked("display mode");
 		publishTiming();
-	blAttachHandler();
+		blAttachHandler();
 		dispUnlock();
+		if (savedPsr > 0 && !fVrrOn) (void)psrSet(savedPsr);
 		const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
 		FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
 		      w == fWidth ? "" : " scaled to the panel", vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
@@ -1321,6 +1392,7 @@ public:
 			for (int i = 0; i < kVblSlots; i++) if (!fVbl[i].proc) {
 				vblEvent();
 				fVbl[i] = { proc, target, ref }; fVblOn[i] = true;
+				vblIrqSync(true);
 				if (iref) *iref = &fVbl[i];
 				FBLOG("vbl: client %d registered (%s)", i, target ? target->getMetaClass()->getClassName() : "no target");
 				return kIOReturnSuccess;
@@ -1333,12 +1405,12 @@ public:
 	int vblSlot(void *iref) const { for (int i = 0; i < kVblSlots; i++) if (iref == &fVbl[i]) return i; return -1; }
 	IOReturn unregisterInterrupt(void *iref) override {
 		int i = vblSlot(iref);
-		if (i >= 0) { vblEvent(); fVblOn[i] = false; fVbl[i] = {}; FBLOG("vbl: client %d unregistered", i); }
+		if (i >= 0) { vblEvent(); fVblOn[i] = false; fVbl[i] = {}; vblIrqSync(false); FBLOG("vbl: client %d unregistered", i); }
 		return kIOReturnSuccess;
 	}
 	IOReturn setInterruptState(void *iref, UInt32 state) override {
 		int i = vblSlot(iref);
-		if (i >= 0) fVblOn[i] = state != 0;
+		if (i >= 0) { fVblOn[i] = state != 0; vblIrqSync(state != 0); }
 		return kIOReturnSuccess;
 	}
 	IOReturn setCursorImage(void *cursorImage) override;
@@ -2088,6 +2160,15 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_blinfo, CTLTYPE_STRING | CTLFLAG_RD | CT
             "eDP AUX backlight protocol, nits range, current level and counters");
 SYSCTL_UINT(_debug, OID_AUTO, intelxefb_bl_gamma, CTLFLAG_RW | CTLFLAG_LOCKED, &gBlGamma, 0,
             "eDP AUX backlight curve: 1 = perceptual x^2.2 (OLED default), 0 = raw linear");
+static int intelxefb_dc SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_dc, "I",
+            "Xe2_LPD Display C-state: 0 = off, 1 = DC5, 2 = DC6 (requires DMC + PW_2 off)");
+static int intelxefb_psr SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_psr, "I",
+            "Xe2_LPD eDP PSR1: 0 = off, 1 = link-standby, 2 = link-off");
+static int intelxefb_dmcinfo SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dmcinfo, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_dmcinfo, "A",
+            "Xe2_LPD DMC, power wells, DC5/DC6 counters and eDP PSR1 status");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_peek, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_peek, "IU",
             "write: MMIO offset to read; read: the register at that offset");
 
@@ -2307,6 +2388,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			IOSimpleLockLock(fFlipLock);
 			fPend.on = true; fPend.aborted = false; fPend.ggtt = target; fPend.done = r->done; fPend.ctx = r->ctx; fPend.cookie = r->cookie;
 			fPend.t0 = mach_absolute_time();
+			vblIrqSyncLocked();
 			IOSimpleLockUnlock(fFlipLock);
 		}
 		if (fVrrOn) {
@@ -2389,6 +2471,7 @@ bool IntelXeFramebuffer::vrrEnableLocked()
 {
 	if (fVrrOn) return true;
 	if (!fVrrCapable || !fVrrAllowed || fPipe < 0 || !fRegs || !fFlipLock) return false;
+	if (fPsrMode > 0) psrDisableLocked();
 	const int t = fPipe;
 	if (!fVblLocked) { FBLOG("vrr: the pipe's frame timestamps are not live, not enabled"); return false; }
 	if (!(rd(TRANS_DDI_FUNC_CTL(t)) & kEnable) || !(rd(TRANSCONF(t)) & kEnable)) { FBLOG("vrr: transcoder not running"); return false; }
@@ -4235,6 +4318,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fFlipLock = IOSimpleLockAlloc();
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
 	blInit();
+	dmcInit();
 	if (!IOFramebuffer::start(provider)) {
 		guardAbandon(); fGuardStage = 0;
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
@@ -4274,8 +4358,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	armVbl();
 	fHpdCall = thread_call_allocate(hpdFire, this);                    // before the hotplug interrupt is unmasked
 	fHpdReenableCall = thread_call_allocate(hpdReenableFire, this);
-	if (!intelxeBootArg("IntelXeFB", "-intelxefb_noirq", dummy, sizeof(dummy))) irqRegister(true);
-	else FBLOG("display irq: off by boot-arg");
+	if (!intelxeBootArg("IntelXeFB", "-intelxefb_noirq", dummy, sizeof(dummy))) {
+		irqRegister(true);
+		vblIrqSync(false);
+	} else FBLOG("display irq: off by boot-arg");
 	fResumeCall = thread_call_allocate(resumeFire, this);
 	coreSaveRestore(false);   // a baseline in case the first sleep comes without a will-suspend event
 	(void)powerRegister(true);
@@ -4303,6 +4389,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
 	sysctl_register_oid(&sysctl__debug_intelxefb_bl); sysctl_register_oid(&sysctl__debug_intelxefb_blinfo); sysctl_register_oid(&sysctl__debug_intelxefb_bl_gamma);
+	sysctl_register_oid(&sysctl__debug_intelxefb_dc); sysctl_register_oid(&sysctl__debug_intelxefb_psr); sysctl_register_oid(&sysctl__debug_intelxefb_dmcinfo);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -4379,6 +4466,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fEdidParse) { IOFree(fEdidParse, sizeof(*fEdidParse)); fEdidParse = nullptr; }
 	if (fCurImgLock) { IOLockFree(fCurImgLock); fCurImgLock = nullptr; }
 	fStopping = true;
+	if (fIsLnl && fRegs) { (void)psrSet(0); (void)dcSet(0); }
 	blank(false);   // unloading must not leave the panel dark
 	if (fRegs && fPipe >= 0) {   // stage 3: back to the firmware's surface, then the slots go
 		dispLock();
@@ -4404,6 +4492,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_bl); sysctl_unregister_oid(&sysctl__debug_intelxefb_blinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_bl_gamma);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_dc); sysctl_unregister_oid(&sysctl__debug_intelxefb_psr); sysctl_unregister_oid(&sysctl__debug_intelxefb_dmcinfo);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -6035,6 +6124,241 @@ static int intelxefb_blinfo SYSCTL_HANDLER_ARGS
 	if (!gThumbFB) return ENODEV;
 	char b[512];
 	int n = gThumbFB->blInfo(b, sizeof b);
+	if (n < 0) n = 0; if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
+	return SYSCTL_OUT(req, b, (size_t)n + 1);
+}
+
+// ---- Xe2_LPD (Lunar Lake Display 20.00) DMC, Power Wells, DC5/DC6 & eDP PSR1 ------
+
+void IntelXeFramebuffer::dmcInit()
+{
+	if (!fIsLnl || fPipe != 0 || !fRegs) return;
+	char dummy[4] = {};
+	if (intelxeBootArg("IntelXeFB", "-intelxefb_nodmc", dummy, sizeof dummy)) {
+		fDmcAllowed = false;
+		FBLOG("dmc: disabled by boot-arg -intelxefb_nodmc");
+		return;
+	}
+	// 1. Load embedded xe2lpd_dmc.bin (Main DMC + Pipe A/B/C DMCs)
+	if (kXe2LpdDmcFwSize > 0) {
+		intelxedmc::Firmware *fw = (intelxedmc::Firmware *)IOMalloc(sizeof(intelxedmc::Firmware));
+		if (fw) {
+			const int perr = intelxedmc::parse(kXe2LpdDmcFw, kXe2LpdDmcFwSize, '*', '*', fw);
+			if (perr == intelxedmc::kOk) {
+				dispLock();
+				// Wa_16015201720 (Display >= 14): disable Pipe A/B DMC clock gating
+				wr(intelxedmc::kGen9ClkgateDis0,
+				   rd(intelxedmc::kGen9ClkgateDis0) | intelxedmc::kMtlPipedmcGatingDisA | intelxedmc::kMtlPipedmcGatingDisB);
+				fDmcWrites = intelxedmc::emitLoadWrites(*fw, [this](uint32_t reg, uint32_t val) { wr(reg, val); });
+				// gen9_set_dc_state_debugmask: mask cores & memory-up for DC5/DC6 entry
+				wr(intelxedmc::kDcStateDebug,
+				   rd(intelxedmc::kDcStateDebug) | intelxedmc::kDcStateDebugMaskCores | intelxedmc::kDcStateDebugMaskMemUp);
+				(void)rd(intelxedmc::kDcStateDebug);
+				const uint32_t ssp = rd(intelxedmc::kDmcSspBase);
+				const uint32_t htp = rd(intelxedmc::kDmcHtpSkl);
+				dispUnlock();
+				fDmcVer = fw->version;
+				fDmcLoaded = (ssp != 0 && htp != 0);
+				FBLOG("dmc: %s v%u.%u %s (%u writes, SSP 0x%08x, HTP 0x%08x)",
+				      kXe2LpdDmcFwName, fDmcVer >> 16, fDmcVer & 0xffffu,
+				      fDmcLoaded ? "loaded" : "VERIFY FAILED", fDmcWrites, ssp, htp);
+			} else {
+				FBLOG("dmc: %s parse failed (%s)", kXe2LpdDmcFwName, intelxedmc::errName(perr));
+			}
+			IOFree(fw, sizeof(intelxedmc::Firmware));
+		}
+	} else {
+		FBLOG("dmc: no embedded xe2lpd_dmc.bin in this build");
+	}
+
+	// 2. Shut down unused UEFI-lit power wells (PW_D -> PW_C -> PW_B -> PW_2) on single-pipe Pipe A eDP.
+	// PW_2 MUST be off before DC5/DC6 can engage; PW_1 and PW_A are never touched.
+	if (!fPipeBAllowed) {
+		dispLock();
+		const uint32_t before = rd(intelxedmc::kPwrWellCtl2);
+		for (uint32_t idx : intelxedmc::kUnusedPwOrder) {
+			const uint32_t reqBit = intelxedmc::pwReqBit(idx);
+			const uint32_t stBit  = intelxedmc::pwStateBit(idx);
+			uint32_t cur = rd(intelxedmc::kPwrWellCtl2);
+			if (cur & reqBit) {
+				wr(intelxedmc::kPwrWellCtl2, cur & ~reqBit);
+				(void)rd(intelxedmc::kPwrWellCtl2);
+				for (int t = 0; t < 20 && (rd(intelxedmc::kPwrWellCtl2) & stBit); t++) IOSleep(1);
+				fPwClearedMask |= reqBit;
+			}
+		}
+		const uint32_t after = rd(intelxedmc::kPwrWellCtl2);
+		dispUnlock();
+		FBLOG("dmc: power wells CTL2 0x%08x -> 0x%08x (cleared req mask 0x%08x)", before, after, fPwClearedMask);
+	}
+
+	// 3. Probe eDP panel DPCD PSR1 / ALPM capabilities (read-only)
+	if (fAux) {
+		uint8_t b = 0;
+		if (!dpcd(intelxedmc::kDpcdMaxLaneCount, &b, 1, false)) fDpcdMaxLane = b;
+		if (!dpcd(intelxedmc::kDpcdAlpmCap, &b, 1, false))      fDpcdAlpmCap = b;
+		if (!dpcd(intelxedmc::kDpcdPsrSupport, &b, 1, false))   fDpcdPsrSupp = b;
+		if (!dpcd(intelxedmc::kDpcdPsrCaps, &b, 1, false))      fDpcdPsrCaps = b;
+		fPsrCapable = (fDpcdPsrSupp & 0x7u) >= 1u;
+		FBLOG("psr: DPCD 0002=0x%02x 002e=0x%02x 0070=0x%02x 0071=0x%02x (PSR1 %s, setup %d us)",
+		      fDpcdMaxLane, fDpcdAlpmCap, fDpcdPsrSupp, fDpcdPsrCaps,
+		      fPsrCapable ? "capable" : "unsupported", intelxedmc::psrSetupTimeUs(fDpcdPsrCaps));
+	}
+
+	// 4. Enable Display DC6 & eDP PSR1 link-off by default on LNL when hardware & DMC are ready.
+	// Kill-switches: -intelxefb_nodmc (all off), -intelxefb_nopsr (PSR1 off), or intelxefb_dc=0..2 / intelxefb_psr=0..2.
+	int bootDc = fDmcLoaded ? 2 : 0;
+	int bootPsr = (fPsrCapable && !intelxeBootArg("IntelXeFB", "-intelxefb_nopsr", dummy, sizeof dummy)) ? 2 : 0;
+	(void)intelxeBootArg("IntelXeFB", "intelxefb_dc", &bootDc, sizeof bootDc);
+	(void)intelxeBootArg("IntelXeFB", "intelxefb_psr", &bootPsr, sizeof bootPsr);
+	if (bootDc > 0) (void)dcSet(bootDc);
+	if (bootPsr > 0) (void)psrSet(bootPsr);
+}
+
+int IntelXeFramebuffer::dcSetLocked(int state)
+{
+	if (!fIsLnl || !fRegs || !fDmcAllowed) return ENOTSUP;
+	if (state < 0 || state > 2) return EINVAL;
+	if (state > 0) {
+		if (!fDmcLoaded) return ENODEV;
+		const uint32_t pw2 = rd(intelxedmc::kPwrWellCtl2);
+		if (pw2 & intelxedmc::pwStateBit(intelxedmc::kPwIdxPw2)) {
+			FBLOG("dmc: refusing DC%d while PW_2 is still on (CTL2 0x%08x)", state == 2 ? 6 : 5, pw2);
+			return EBUSY;
+		}
+	}
+	const uint32_t target = (state == 2) ? intelxedmc::kDcStateEnUptoDc6
+	                      : (state == 1) ? intelxedmc::kDcStateEnUptoDc5
+	                                     : intelxedmc::kDcStateDisable;
+	uint32_t v = rd(intelxedmc::kDcStateEn);
+	v = (v & ~intelxedmc::kDcStateEnDc5Dc6Mask) | target;
+	wr(intelxedmc::kDcStateEn, v);
+	(void)rd(intelxedmc::kDcStateEn);
+	fDcState = state;
+	FBLOG("dmc: DC_STATE_EN -> 0x%08x (%s)", rd(intelxedmc::kDcStateEn),
+	      state == 2 ? "DC6" : state == 1 ? "DC5" : "off");
+	return 0;
+}
+
+int IntelXeFramebuffer::dcSet(int state)
+{
+	dispLock();
+	int err = dcSetLocked(state);
+	dispUnlock();
+	if (!err) vblIrqSync(state == 0);
+	return err;
+}
+
+void IntelXeFramebuffer::psrDisableLocked()
+{
+	if (!fRegs || fPipe != 0) return;
+	uint32_t ctl = rd(intelxedmc::kEdpPsrCtlA);
+	if (ctl & intelxedmc::kPsrEnable) {
+		wr(intelxedmc::kEdpPsrCtlA, ctl & ~intelxedmc::kPsrEnable);
+		(void)rd(intelxedmc::kEdpPsrCtlA);
+		for (int t = 0; t < 100 && (rd(intelxedmc::kEdpPsrStatusA) & intelxedmc::kPsrStatusStateMask); t++) IOSleep(1);
+	}
+	if (fAux) {
+		uint8_t zero = 0;
+		(void)dpcd(intelxedmc::kDpcdPsrEnCfg, &zero, 1, true);
+	}
+	fPsrMode = 0;
+}
+
+int IntelXeFramebuffer::psrSet(int mode)
+{
+	if (!fIsLnl || fPipe != 0 || !fRegs || !fAux) return ENOTSUP;
+	if (mode < 0 || mode > 2) return EINVAL;
+	dispLock();
+	if (mode == 0) {
+		psrDisableLocked();
+		FBLOG("psr: disabled (CTL 0x%08x STATUS 0x%08x %s)",
+		      rd(intelxedmc::kEdpPsrCtlA), rd(intelxedmc::kEdpPsrStatusA),
+		      intelxedmc::psrStatusName(rd(intelxedmc::kEdpPsrStatusA)));
+		dispUnlock();
+		vblIrqSync(true);
+		return 0;
+	}
+	if (!fPsrCapable) { dispUnlock(); return ENOTSUP; }
+	if (fBlanked || fVrrOn) { dispUnlock(); return EBUSY; }
+	const uint32_t vt = fModeVT ? fModeVT : (fVT ? fVT : (fHeight + 120u));
+	const uint32_t ht = fHT ? fHT : (fWidth + 374u);
+	const uint64_t pclkHz = fPclkCur ? fPclkCur : fPclk;
+	const uint32_t pclkKhz = (uint32_t)(pclkHz / 1000ull);
+	const auto cfg = intelxedmc::computePsr1Config(fDpcdMaxLane, fDpcdPsrSupp, fDpcdPsrCaps,
+	                                               fHeight, vt, ht, pclkKhz, mode, false);
+	if (!cfg.valid) { dispUnlock(); return EINVAL; }
+	if (fPsrMode > 0) psrDisableLocked();
+
+	uint8_t pre = cfg.dpcdEnPre, en = cfg.dpcdEnCfg;
+	if (dpcd(intelxedmc::kDpcdPsrEnCfg, &pre, 1, true) || dpcd(intelxedmc::kDpcdPsrEnCfg, &en, 1, true)) {
+		dispUnlock();
+		return EIO;
+	}
+	wr(intelxedmc::kEdpPsrDebugA, cfg.psrDebug);
+	uint32_t oldCtl = rd(intelxedmc::kEdpPsrCtlA) & intelxedmc::kPsrRestoreCtxMask;
+	wr(intelxedmc::kEdpPsrCtlA, oldCtl | cfg.psrCtl);
+	(void)rd(intelxedmc::kEdpPsrCtlA);
+	fPsrMode = mode;
+	FBLOG("psr: PSR1 %s enabled (DPCD 0170=0x%02x, CTL 0x%08x, DBG 0x%08x, setup %u us / %u lines, setup_frames=%u)",
+	      cfg.linkStandby ? "link-standby" : "link-off", en,
+	      rd(intelxedmc::kEdpPsrCtlA), rd(intelxedmc::kEdpPsrDebugA),
+	      cfg.setupTimeUs, cfg.setupLines, cfg.entrySetupFrames);
+	dispUnlock();
+	vblIrqSync(false);
+	return 0;
+}
+
+int IntelXeFramebuffer::dmcInfo(char *buf, size_t len)
+{
+	if (!fRegs) return snprintf(buf, len, "no MMIO");
+	uint32_t vblMask = 0;
+	for (int i = 0; i < kVblSlots; i++) if (fVbl[i].proc && fVblOn[i]) vblMask |= (1u << i);
+	const uint32_t ssp = rd(intelxedmc::kDmcSspBase);
+	const uint32_t htp = rd(intelxedmc::kDmcHtpSkl);
+	const uint32_t pw2 = rd(intelxedmc::kPwrWellCtl2);
+	const uint32_t dcEn = rd(intelxedmc::kDcStateEn);
+	const uint32_t dc5 = rd(intelxedmc::kDg1DmcDebugDc5Count);
+	const uint32_t dc3 = rd(intelxedmc::kDg1DmcDebug3);
+	const uint32_t pctl = rd(intelxedmc::kEdpPsrCtlA);
+	const uint32_t pst  = rd(intelxedmc::kEdpPsrStatusA);
+	const uint32_t pcnt = rd(intelxedmc::kEdpPsrPerfCntA) & 0xFFFFFFu;
+	const uint32_t imr  = rd(DE_PIPE_IMR(fPipe));
+	return snprintf(buf, len,
+		"dmc loaded=%d v%u.%u writes=%u ssp=0x%08x htp=0x%08x | pw_ctl2=0x%08x cleared=0x%08x | "
+		"dc=%d dc_en=0x%08x dc5_cnt=%u dc3co_cnt=%u | "
+		"psr=%d cap=%d (dpcd 0002=0x%02x 002e=0x%02x 0070=0x%02x 0071=0x%02x) ctl=0x%08x st=0x%08x(%s) perf_ms=%u | vbl_on=0x%x masked=%d imr=0x%08x",
+		(int)fDmcLoaded, fDmcVer >> 16, fDmcVer & 0xffffu, fDmcWrites, ssp, htp,
+		pw2, fPwClearedMask, fDcState, dcEn, dc5, dc3,
+		fPsrMode, (int)fPsrCapable, fDpcdMaxLane, fDpcdAlpmCap, fDpcdPsrSupp, fDpcdPsrCaps,
+		pctl, pst, intelxedmc::psrStatusName(pst), pcnt, vblMask, (int)fVblMasked, imr);
+}
+
+static int intelxefb_dc SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	int v = gThumbFB->dcState();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (!rootOnly()) return EPERM;
+	return gThumbFB->dcSet(v);
+}
+
+static int intelxefb_psr SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	int v = gThumbFB->psrState();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (!rootOnly()) return EPERM;
+	return gThumbFB->psrSet(v);
+}
+
+static int intelxefb_dmcinfo SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	char b[512];
+	int n = gThumbFB->dmcInfo(b, sizeof b);
 	if (n < 0) n = 0; if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
 	return SYSCTL_OUT(req, b, (size_t)n + 1);
 }

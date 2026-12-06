@@ -27,7 +27,7 @@
 - **跨进程零拷贝 `surfvram`（`intelxe_surfvram=2`）**：在无独立 VRAM 的统一内存核显上打通 `IOSurface` 零拷贝共享与 Tile4 `XY_BLOCK_COPY_BLT`，并提升 `WindowServer` 至 GuC HIGH 优先级。
 
 ### 2. Media GT 20.00 全格式视频硬解与硬编（`IntelXe.kext` — M5）
-- **VCS0 + HuC `9.4.13` + GSC `cv104.1.0`**：冷启动自动加载并完成 GSCCS0 + PXP 4.3 双重认证，解除 800 MHz 限制解锁 **1200 MHz 满频**。
+- **VCS0 + HuC `9.4.13` + GSC `cv104.1.0` + Media C6 / 电源门控**：冷启动自动加载并完成 GSCCS0 + PXP 4.3 双重认证，解除 800 MHz 限制解锁 **1200 MHz 满频**；为 Media 20.00 启用 `VCS0` HCP/MFXVDENC 硬件电源门控（`POWERGATE_ENABLE=0x1a`），实测 Media C6 驻留率 **96–99%**。
 - **VideoToolbox 全链路加速**：支持 **H.264 / HEVC / AV1 / VP9 硬件解码** 与 **H.264 / HEVC / AV1 硬件编码**；通过 `vcs_flush_ccs=7` 与 `SCRATCH3_LBCF=0x20000` 根治硬件解码画面底部 Flat-CCS 花点。
 - **实测成绩**：`vtencq` HEVC VBR 硬编 + 硬解达 **`108.8 fps`**（60/60 比特精确通过），Edge 播放 B 站 4K60 AVC/AV1 流畅无花点。
 
@@ -35,6 +35,7 @@
 - **2.8K 120Hz OLED 与零拷贝翻页**：接管 BIOS GOP 帧缓冲，实现系统内存零拷贝硬件翻页、Xe2_LPD AUX EDID 读取（`0x16fa10` + PICA 电源域）、DSC 60/120 Hz LRR、16:10 HiDPI 缩放（`intelxefb_hidpi=1`）及 10-bit 硬件 Pipe Gamma（`nmxgamma=1`）。
 - **硬件光标平面**：启用 Display 20.00 原生硬件光标，降低桌面合成 CPU 开销。
 - **macOS 原生 OLED/LCD 背光与 `x^2.2` 感知曲线**：通过 eDP DPCD AUX 控制亮度，内置纯整数 65 点 `x^2.2` 感知 LUT（`debug.intelxefb_bl_gamma=1`，支持运行期实时切换 A/B 对比）并跳过冗余 AUX 写入（解决低亮度第一格刺眼与高亮度段无感问题，2082 项单测全过）。
+- **Display 20.00 全套省电状态机（DMC v2.29 + DC6 + eDP PSR1 + 空闲 VBLANK 屏蔽）**：内嵌 `xe2lpd_dmc.bin`（`v2.29`），开机自动关闭 UEFI 残留的无用电源域（`PW_2 / PW_B / PW_C`，`CTL2: 0xfc0f -> 0x0c03`），默认开启 **DC6**（`debug.intelxefb_dc=2`）、**eDP PSR1 link-off**（`debug.intelxefb_psr=2`）与空闲 VBLANK 动态屏蔽（支持 `-intelxefb_nodmc` / `-intelxefb_nopsr` 开关）；实测静屏封装功耗从 **`8.9–11.7 W`** 降至 **`4.0 W`**（`GT 0.0 W`，`54 °C`，1 小时实测 847 次 DC5/DC6 切换、0 报错）。
 
 ### 4. `NVMTLDriver` 桌面防闪屏与动画流畅度优化
 - **Electron / Chromium 多窗口闪屏根治（`nvmtl_isync_list`）**：突破单命令缓冲区 8 个共享 `IOSurface` 围栏上限（64 槽内联 + 动态堆扩容），解决 `surfvram=2` 下切换窗口时背景应用（Antigravity、QQ、网易云等）动效区闪屏。
@@ -59,6 +60,7 @@
 | 浏览器图形（Edge MotionMark 1.3.1） | **1335.81 @ 90 fps**（±1.92%） |
 | 桌面窗口拖动（2880×1800 @ 120 Hz OLED） | **~111.4 FPS**（较关闭 `surfvram` 提升 2.43×） |
 | 视频硬件编解码（`vtencq` HEVC VBR） | **108.8 fps**（60/60 通过，Media GT 1200 MHz 满频） |
+| 静屏待机功耗（DMC v2.29 + DC6 + PSR1 link-off） | **4.0 W**（`IA 0.4 W / GT 0.0 W`，**54 °C**；较优化前 `8.9–11.7 W` 降幅 >55%） |
 | 长时间日常运行健康度 | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
 
 ---
@@ -104,7 +106,7 @@
 
 - **整机 S3 睡眠唤醒**：息屏唤醒（`pmset displaysleepnow`）**100% 正常**（含 OLED 亮度恢复）；整机深度睡眠暂未适配（Lunar Lake 轻薄本默认 S0ix Modern Standby，且 `IntelXe::gpuResume()` 仍需补齐 LNL GSC/HuC/1200 MHz 重载与 Flat-CCS 休眠保存恢复）。
 - **Safari 硬件加速（已支持，需可选 SSV 一键安装）**：因 `com.apple.WebKit.GPU` 沙盒禁止 `mmap` `/Library/GPUBundles`，需运行 `sudo ./safari-ssv/install-safari-ssv.sh --apply` 将自包含 `NVMTLDriver.bundle`（含解码库）封入系统卷快照；实测 Safari Metal 渲染与 4K `VCS0` 硬解零拷贝均正常（macOS 系统更新后需重跑一次；Edge / Chrome / Firefox / Electron 应用无需 SSV 开箱即用）。
-- **Type-C 外接显示与省电状态机（DMC / DC / PSR / Media C6）**：尚未实现。
+- **Type-C 外接显示与共享 IOSurface Flat-CCS 压缩**：外接显示（Xe2_LPD C10/C20 PHY + PICA/FIA 完整 modeset）与跨进程共享 Tile4+Flat-CCS 尚未实现。
 - **纯命令行 `ffmpeg` / VideoProc 首帧探测**：因 macOS 15/26 封锁第三方 `/Library/Video/Plug-Ins` 签名，编解码器在 `NVMTLDriver` 加载时动态注册；纯 CLI 进程首帧需用 `DYLD_INSERT_LIBRARIES` 预加载调用 `MTLCreateSystemDefaultDevice()` 的小 dylib，带界面的 OBS / QuickTime / Edge / IINA 均自动生效。
 
 ---
