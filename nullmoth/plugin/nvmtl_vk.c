@@ -195,12 +195,21 @@ static int nvmtl_igpu_ccs_on(void)
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&lk);
     if (now >= next) {
-        next = now + 1000000000ull;
         int v = 0; size_t sz = sizeof v;
-        cached = (sysctlbyname("debug.intelxe.sys_flat_ccs", &v, &sz, NULL, 0) == 0 && v >= 2);
-        if (cached != said) {
-            said = cached;
-            nvlog("vk: iGPU flat CCS (debug.intelxe.sys_flat_ccs=%d) -> %s", v, cached ? "ON" : "off");
+        if (sysctlbyname("debug.intelxe.sys_flat_ccs", &v, &sz, NULL, 0) == 0) {
+            next = now + 1000000000ull;
+            cached = (v >= 2);
+            if (cached != said) {
+                said = cached;
+                nvlog("vk: iGPU flat CCS (debug.intelxe.sys_flat_ccs=%d) -> %s", v, cached ? "ON" : "off");
+            }
+        } else if (errno == EPERM || errno == EACCES) {
+            /* Sandboxed process (e.g. com.apple.WebKit.GPU) cannot read debug.* sysctls; stop polling to avoid log spam */
+            next = UINT64_MAX;
+            cached = 0;
+        } else {
+            next = now + 1000000000ull;
+            cached = 0;
         }
     }
     const int r = cached;
@@ -340,6 +349,16 @@ static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr; static PFN_vkCreateInst
    device, so Safari's WebGL had none. */
 static int nvmtl_devnull_fd(int flags)
 {
+    static _Atomic int g_dup_stdio = -1;   /* >= 0 once /dev/null open was denied by sandbox */
+    int s_cached = atomic_load_explicit(&g_dup_stdio, memory_order_relaxed);
+    if (s_cached >= 0) {
+        int d = dup(s_cached);
+        if (d >= 0) {
+            if (flags & O_CLOEXEC) (void)fcntl(d, F_SETFD, FD_CLOEXEC);
+            return d;
+        }
+        atomic_store_explicit(&g_dup_stdio, -1, memory_order_relaxed);
+    }
     int fd = open("/dev/null", flags);
     if (fd >= 0 || (errno != EPERM && errno != EACCES)) return fd;
     const int err = errno;
@@ -349,6 +368,7 @@ static int nvmtl_devnull_fd(int flags)
         int d = dup(s);
         if (d < 0) continue;
         if (flags & O_CLOEXEC) (void)fcntl(d, F_SETFD, FD_CLOEXEC);
+        atomic_store_explicit(&g_dup_stdio, s, memory_order_relaxed);
         static int said; if (!said++) nvlog("vk: /dev/null cannot be opened in %s (a sandbox): its descriptor %d is used instead", getprogname(), s);
         return d;
     }

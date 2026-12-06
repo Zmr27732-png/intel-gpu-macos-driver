@@ -138,6 +138,11 @@ jobs:
             /tmp/mtl_preload.m -o build/out/libmtl_preload.dylib -framework Foundation -framework Metal
           codesign -f -s - build/out/libmtl_preload.dylib
 
+          echo "=== Building sigcheck (for one-command Safari SSV installer) ==="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra \
+            user/tools/sigcheck.c -o build/out/sigcheck
+          codesign -f -s - build/out/sigcheck
+
       - name: Assemble 2-zip Release bundle (EFI-Kexts + macOS-Runtime + SHA256SUMS)
         run: |
           set -euo pipefail
@@ -190,6 +195,28 @@ jobs:
             ditto "$UP_ROOT/Library/GPUBundles/nvmtl-allow.txt" "$RT_STAGE/GPUBundles/nvmtl-allow.txt"
           fi
           ditto build/out/libmtl_preload.dylib "$RT_STAGE/tools/libmtl_preload.dylib"
+
+          # Bundle one-command Safari SSV installer + pre-rewritten @loader_path decoder dylibs (no CLT required on target Mac)
+          mkdir -p "$RT_STAGE/safari-ssv/codecs"
+          install -m 755 user/tools/install-safari-ssv.sh "$RT_STAGE/safari-ssv/install-safari-ssv.sh"
+          install -m 755 user/tools/ssv-install.sh        "$RT_STAGE/safari-ssv/ssv-install.sh"
+          install -m 755 build/out/sigcheck               "$RT_STAGE/safari-ssv/sigcheck"
+          for f in libavutil.61.dylib libavcodec.63.dylib libintelxeav1dec.dylib; do
+            install -m 755 "$UP_ROOT/Library/GPUBundles/nvmtl/$f" "$RT_STAGE/safari-ssv/codecs/$f"
+          done
+          install_name_tool -id "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libavutil.61.dylib"
+          install_name_tool -id "@loader_path/libavcodec.63.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavutil.61.dylib" "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libavcodec.63.dylib"
+          install_name_tool -id "@loader_path/libintelxeav1dec.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavcodec.63.dylib" "@loader_path/libavcodec.63.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavutil.61.dylib" "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libintelxeav1dec.dylib"
+          for f in libavutil.61.dylib libavcodec.63.dylib libintelxeav1dec.dylib; do
+            codesign -f -s - "$RT_STAGE/safari-ssv/codecs/$f"
+          done
+
           ditto README.md                      "$RT_STAGE/README.md"
           ditto README.zh-CN.md                "$RT_STAGE/README.zh-CN.md"
 

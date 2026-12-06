@@ -42,11 +42,13 @@
 - **Launchpad & Dock Animation Smoothness**:
   - `nvmtl_fo_partition`: Axis-aligned quad-batch fast path + 16-triangle SSE2 super-box hierarchy + division-free `nsh==1` (**6.7×–10.1×** faster on CoreAnimation quad grids, **2.4×** faster on curved genie warp meshes; verified on 20,009 host tests + 220,619 upstream `fetchorder_check` pairs).
   - `nvmtl_privpark`: Extended to recycle **mipmapped (`1..16` levels)**, depth, and MSAA private render targets (eliminates Tahoe Liquid Glass `create_variable_blur_mip_surface` per-frame BO/CCS/TLB churn).
-- **Edge 158+ GPU Sandbox Fix**: Automatic `XDG_RUNTIME_DIR` fallback + expanded `NVMTL_SURFIMP_SLOTS` (`16 -> 48`).
+- **Edge 158+ & Safari (`WebKit.GPU`) Sandbox Support**:
+  - Automatic `XDG_RUNTIME_DIR` fallback + expanded `NVMTL_SURFIMP_SLOTS` (`16 -> 48`).
+  - VideoToolbox codec loading via `nvmtl_companion()` (resolves `<bundle>/Contents/Frameworks/nvmtl/` first) + `@loader_path`-rewritten decoder libraries packaged by one-command `user/tools/install-safari-ssv.sh`, enabling **Safari Metal + 4K Vulkan Video direct HW decode (`0 CPU copy`, `0 errors`)**; caches sandbox denials for `/dev/null` and `debug.intelxe.sys_flat_ccs` to eliminate kernel log spam.
 
 ### 5. `HybridPM.kext` & CI
 - **Lunar Lake (`0xBD`) Hybrid CPU Scaling**: Enables full P-core turbo (4.0+ GHz) with `_rdmsr_carefully` guards.
-- **GitHub Actions CI**: Pins `linux-firmware 20261019`, fetches LNL GuC/HuC/GSC, runs `devices.py` + all 9 host unit test suites, and builds both `IntelXe.kext` and `IntelXeFB.kext`.
+- **GitHub Actions CI**: Pins `linux-firmware 20261019`, fetches LNL GuC/HuC/GSC, runs `devices.py` + all 9 host unit test suites, and packages `EFI-Kexts.zip` + `macOS-Runtime.zip` (including the prebuilt `safari-ssv/` one-command installer and `SHA256SUMS.txt`).
 
 ---
 
@@ -80,13 +82,19 @@
 4. **macOS Userspace GPU Bundle (`/Library/GPUBundles/`)**:
    - Install `NVMTLDriverLib.bundle` (with the latest `NVMTLDriver` ad-hoc signed via `codesign -f -s -`) and `/Library/GPUBundles/nvmtl/*` (`libvulkan_intel.dylib`, `intel_icd.json`, `libintelxeav1dec.dylib`, `libintelxevenc.dylib`, `libavcodec.63.dylib`, `libavutil.61.dylib`).
    - Reboot so `WindowServer` reloads the new `NVMTLDriver`.
+5. **(Optional) One-Command Safari Metal & 4K Hardware Video Decode**:
+   - After installing `/Library/GPUBundles/`, run one command from the extracted `macOS-Runtime` folder and reboot (no Xcode CLT required; revert cleanly anytime with `--uninstall`):
+     ```bash
+     sudo ./safari-ssv/install-safari-ssv.sh --apply
+     ```
+     *(Re-run once after any macOS OTA update that replaces the sealed system snapshot.)*
 
 ---
 
 ## Known Limitations on Lunar Lake
 
 - **Full S3 System Sleep / Wake**: Display sleep (`pmset displaysleepnow`) works 100%, including OLED backlight restore; full S3 sleep is deferred (Lunar Lake laptops default to S0ix Modern Standby, and `IntelXe::gpuResume()` still needs LNL GSC/HuC/1200 MHz reload + Flat-CCS suspend eviction).
-- **Safari GPU Acceleration**: Requires optional SSV system-volume install (`user/tools/ssv-install.sh`) because `com.apple.WebKit.GPU` blocks `/Library/GPUBundles`. Edge/Chrome/Firefox/Electron apps work out of the box.
+- **Safari GPU Acceleration & 4K HW Decode (Supported via Optional One-Command SSV Install)**: Because `com.apple.WebKit.GPU` blocks `file-map-executable` under `/Library/GPUBundles`, run `sudo ./safari-ssv/install-safari-ssv.sh --apply` to install the self-contained `NVMTLDriver.bundle` (with `@loader_path` decoder libs) into the system volume snapshot (re-run after macOS OTA updates). Edge/Chrome/Firefox/Electron work out of the box without SSV.
 - **External Type-C Displays & DMC/DC/PSR/Media C6 Power Saving**: Not yet implemented.
 - **CLI `ffmpeg` First-Session VideoToolbox**: Because VideoToolbox copies its registry before loading Metal on the first call, pure CLI tools (`ffmpeg` / VideoProc probes) need a tiny `MTLCreateSystemDefaultDevice()` preload dylib via `DYLD_INSERT_LIBRARIES`. GUI apps (OBS, QuickTime, Edge, IINA) work automatically.
 

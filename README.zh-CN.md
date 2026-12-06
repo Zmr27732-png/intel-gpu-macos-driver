@@ -41,11 +41,13 @@
 - **启动台（Launchpad）与 Dock 最小化/复原动画大幅提速**：
   - `nvmtl_fo_partition`：新增轴对齐四边形网格快速路径 + 16-tri SSE2 超包围盒 + 无除法 `nsh==1` 早退（CoreAnimation 四边形网格提速 **6.7×–10.1×**，Dock 神奇效果曲面网格提速 **2.4×**；通过 20,009 本地测试 + 上游 `fetchorder_check` 220,619 随机对 0 误判）。
   - `nvmtl_privpark`：扩展支持 **多级 mipmap（`1..16` 级）**、深度缓冲与 MSAA 私有渲染目标复用，消除 Tahoe 毛玻璃每帧 BO 分配 / CCS 清零 / VM 解绑 / TLB 刷新抖动。
-- **Edge 158+ 沙盒修复**：补充 `XDG_RUNTIME_DIR` 兜底与扩容 `NVMTL_SURFIMP_SLOTS`（`16 -> 48`）。
+- **Edge 158+ 与 Safari (`WebKit.GPU`) 沙盒完整支持**：
+  - 补充 `XDG_RUNTIME_DIR` 兜底与扩容 `NVMTL_SURFIMP_SLOTS`（`16 -> 48`）。
+  - VideoToolbox 硬解动态库改为经 `nvmtl_companion()` 优先解析 SSV bundle 内的 `Contents/Frameworks/nvmtl/`，配合打包进 SSV 的 `@loader_path` 解码库与一键脚本 `user/tools/install-safari-ssv.sh`，实测 Safari **4K H.264 Vulkan Video 直解 + 零 CPU 拷贝（`VCS0` 硬解、0 错误）**；并缓存沙盒内 `/dev/null` 与 `debug.intelxe.sys_flat_ccs` 拒绝状态，消除日志刷屏。
 
 ### 5. `HybridPM.kext` 与 GitHub Actions CI
 - **Lunar Lake (`0xBD`) 混合核调频**：`HybridPM.kext` 支持 4P + 4 LP-E 核（`_rdmsr_carefully` 保护），P 核可正常睿频至 4.0+ GHz。
-- **自动化构建（`.github/workflows/build-kext.yml`）**：锁定 `linux-firmware 20261019` 拉取全套 LNL 固件（GuC + HuC + GSC），自动运行 `devices.py` 与全部 9 组宿主机单测并打包 `IntelXe.kext.zip` + `IntelXeFB.kext.zip`。
+- **自动化构建（`.github/workflows/build-kext.yml`）**：锁定 `linux-firmware 20261019` 拉取全套 LNL 固件（GuC + HuC + GSC），自动运行 `devices.py` 与全部 9 组宿主机单测，打包 `EFI-Kexts.zip` + `macOS-Runtime.zip`（内含预构建 `safari-ssv/` 一键安装包与 `SHA256SUMS.txt`）。
 
 ---
 
@@ -89,13 +91,19 @@
    ```
 2. 将 **`NVMTLDriverLib.bundle`**（内含最新版 `NVMTLDriver`，执行 `sudo codesign -f -s - /Library/GPUBundles/NVMTLDriverLib.bundle`）及 **`nvmtl/`**（`libvulkan_intel.dylib`、`intel_icd.json`、`libintelxeav1dec.dylib`、`libintelxevenc.dylib`、`libavcodec.63.dylib`、`libavutil.61.dylib`）安装至 `/Library/GPUBundles/`。
 3. **重启系统**（让 `WindowServer` 重新加载新版 `NVMTLDriver`）。
+4. **（可选）一键启用 Safari Metal 与 4K 硬件视频解码**：
+   完成上述 `/Library/GPUBundles` 安装后，在解压出的 `macOS-Runtime` 目录内运行一条命令并重启即可（无需 Xcode CLT；回滚用 `--uninstall`）：
+   ```bash
+   sudo ./safari-ssv/install-safari-ssv.sh --apply
+   ```
+   > 每次 macOS 系统 OTA 更新还原系统卷快照后，重新执行一遍上述命令即可恢复 Safari 加速。
 
 ---
 
 ## 已知限制与待做项
 
 - **整机 S3 睡眠唤醒**：息屏唤醒（`pmset displaysleepnow`）**100% 正常**（含 OLED 亮度恢复）；整机深度睡眠暂未适配（Lunar Lake 轻薄本默认 S0ix Modern Standby，且 `IntelXe::gpuResume()` 仍需补齐 LNL GSC/HuC/1200 MHz 重载与 Flat-CCS 休眠保存恢复）。
-- **Safari 硬件加速**：`com.apple.WebKit.GPU` 沙盒禁止加载 `/Library/GPUBundles`，需可选执行 `user/tools/ssv-install.sh` 封入系统卷才能启用；Edge / Chrome / Firefox / Electron 应用开箱即用。
+- **Safari 硬件加速（已支持，需可选 SSV 一键安装）**：因 `com.apple.WebKit.GPU` 沙盒禁止 `mmap` `/Library/GPUBundles`，需运行 `sudo ./safari-ssv/install-safari-ssv.sh --apply` 将自包含 `NVMTLDriver.bundle`（含解码库）封入系统卷快照；实测 Safari Metal 渲染与 4K `VCS0` 硬解零拷贝均正常（macOS 系统更新后需重跑一次；Edge / Chrome / Firefox / Electron 应用无需 SSV 开箱即用）。
 - **Type-C 外接显示与省电状态机（DMC / DC / PSR / Media C6）**：尚未实现。
 - **纯命令行 `ffmpeg` / VideoProc 首帧探测**：因 macOS 15/26 封锁第三方 `/Library/Video/Plug-Ins` 签名，编解码器在 `NVMTLDriver` 加载时动态注册；纯 CLI 进程首帧需用 `DYLD_INSERT_LIBRARIES` 预加载调用 `MTLCreateSystemDefaultDevice()` 的小 dylib，带界面的 OBS / QuickTime / Edge / IINA 均自动生效。
 
