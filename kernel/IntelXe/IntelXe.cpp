@@ -2381,11 +2381,23 @@ void IntelXe::gpuSuspend() {
 		forcewake(false);
 		say("suspend: GuC soft reset %d\n", err);
 	}
+	if (mCtOn && forcewake(true, MEDIA_GT_GSI_OFFSET)) {
+		uint32_t a[1] = {0x5507}, reply = 0;   // xe_uc_suspend on media GT (critical in PCI D0 S0ix)
+		const int err = mmioSend(a, 1, &reply, MEDIA_GT_GSI_OFFSET);
+		forcewake(false, MEDIA_GT_GSI_OFFSET);
+		say("suspend: media GuC soft reset %d\n", err);
+	}
+	if (gFwHold) fwHold(false);   // release debug forcewake hold so GT0 RC6 / Media MC6 can engage during sleep
 	if (irqOn) wr(0x190008, 0);   // DG1_MSTR_TILE_INTR
 	IOLockLock(gFwLock);
-	const uint32_t f0 = fwCount[0], f1 = fwCount[1];
+	const uint32_t f0 = fwCount[0], f1 = fwCount[1], me = mediaEngCount;
 	IOLockUnlock(gFwLock);
-	if (f0 || f1) say("suspend: forcewake still referenced (GT %u, media %u): re-requested at resume\n", f0, f1);
+	const uint32_t ack0 = rd(FORCEWAKE_ACK_GT_MTL), ack1 = rd(MEDIA_GT_GSI_OFFSET + FORCEWAKE_ACK_GT_MTL);
+	if (f0 || f1 || me)
+		say("suspend: forcewake still referenced (GT %u, media %u, mediaEng %u, ack 0x%x/0x%x): re-requested at resume\n",
+			f0, f1, me, ack0, ack1);
+	else
+		say("suspend: forcewake clear (ack GT 0x%x, media 0x%x)\n", ack0, ack1);
 	// The energy counters may restart while the card is off: the first reading after resume only re-bases them. Set
 	// together with `suspended` under gPmtLock, so that no PMT read between the two takes the re-base before sleep.
 	IOLockLock(gPmtLock);
@@ -2470,8 +2482,10 @@ int IntelXe::gpuResume() {
 	IOLockUnlock(gH2gLock[0]);
 	if ((err = firstBatchSetupOnly())) return err;
 	if (forcewake(true)) {
-		wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340 (bringUp)
-		wr(0xb194 + 3 * 8, 0xf);
+		if (xePlatformHasVram(gXePlat)) {
+			wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340 (BMG 20.01 only, matching bringUp)
+			wr(0xb194 + 3 * 8, 0xf);
+		}
 		pcStart();
 		forcewake(false);
 	}
@@ -3908,6 +3922,12 @@ int IntelXe::hucUpload() {
 	flushRange(mHucMem->getBytesNoCopy(), gActiveHucFwSize);
 	int err = ggttMap(mHucMem, mHucG, M);
 	if (err) return err;
+	const uint32_t loadInfo = rd(M + HUC_KERNEL_LOAD_INFO);
+	if (loadInfo & 1u) {   // xe_huc_upload: on Gen12+/Xe2 in PCI D0, HuC survives reset in locked WOPCM; do not DMA over it
+		say("HuC %u.%u.%u: already loaded in WOPCM (load info 0x%08x), skipping DMA\n", (ver >> 16) & 0xff,
+			(ver >> 8) & 0xff, ver & 0xff, loadInfo);
+		return 0;
+	}
 	wr(M + DMA_ADDR_0_LOW, mHucG + css);
 	wr(M + DMA_ADDR_0_HIGH, 8u << 16);              // DMA_ADDRESS_SPACE_GGTT
 	wr(M + DMA_ADDR_1_LOW, 0);
