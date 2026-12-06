@@ -179,43 +179,7 @@ static void nvmtl_vk_budget_charge(uint64_t bytes)
 static uint64_t g_vram_bytes, g_sys_bytes, g_spilled;
 static int g_integrated;   /* VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (M7: unified memory switch) */
 int nvmtl_vk_is_integrated(void) { return g_integrated; }
-static int nvmtl_igpu_ccs_on(void)
-{
-    static int env = -2;
-    if (env == -2) {
-        const char *e = getenv("NVMTL_IGPU_CCS");
-        env = (e && e[0]) ? (e[0] == '1' ? 1 : 0) : -1;
-    }
-    if (env >= 0) return env;
-    /* No explicit env override: poll kernel debug.intelxe.sys_flat_ccs once per second (0 off, 1 kernel ready for
-       NVMTL_IGPU_CCS=1 opt-in tests, 2 live opt-in for WindowServer and apps). */
-    static uint64_t next;
-    static int cached, said = -1;
-    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    os_unfair_lock_lock(&lk);
-    if (now >= next) {
-        int v = 0; size_t sz = sizeof v;
-        if (sysctlbyname("debug.intelxe.sys_flat_ccs", &v, &sz, NULL, 0) == 0) {
-            next = now + 1000000000ull;
-            cached = (v >= 2);
-            if (cached != said) {
-                said = cached;
-                nvlog("vk: iGPU flat CCS (debug.intelxe.sys_flat_ccs=%d) -> %s", v, cached ? "ON" : "off");
-            }
-        } else if (errno == EPERM || errno == EACCES) {
-            /* Sandboxed process (e.g. com.apple.WebKit.GPU) cannot read debug.* sysctls; stop polling to avoid log spam */
-            next = UINT64_MAX;
-            cached = 0;
-        } else {
-            next = now + 1000000000ull;
-            cached = 0;
-        }
-    }
-    const int r = cached;
-    os_unfair_lock_unlock(&lk);
-    return r;
-}
+static int nvmtl_igpu_ccs_on(void);
 static int g_budget_ext;
 static int g_rt;
 static int g_bary;  /* VK_KHR_fragment_shader_barycentric with fragmentShaderBarycentric: backs the barycentric claim */
@@ -641,7 +605,68 @@ struct nvmtl_anv_surface_vram_req { uint32_t version, surface_id, plane, flags; 
 #define NVMTL_MOD_4_TILED_LNL_CCS ((0x01ull << 56) | 16ull)   /* I915_FORMAT_MOD_4_TILED_LNL_CCS */
 #define NVMTL_SF_OPT_IN_SV_CCS    0x43435331u                 /* INTELXE_SURFACE_FENCE_OPT_IN_SV_CCS */
 #define NVMTL_SF_QUERY_SV_CCS     0x43435332u                 /* INTELXE_SURFACE_FENCE_QUERY_SV_CCS */
+#define NVMTL_SF_QUERY_IGPU_CCS   0x43435333u                 /* INTELXE_SURFACE_FENCE_QUERY_IGPU_CCS */
 static int nvmtl_vk_sv_ccs_on(void);
+static int nvmtl_igpu_ccs_on(void)
+{
+    static int env = -2;
+    if (env == -2) {
+        const char *e = getenv("NVMTL_IGPU_CCS");
+        env = (e && e[0]) ? (e[0] == '1' ? 1 : 0) : -1;
+    }
+    if (env >= 0) return env;
+    /* No explicit env override: poll kernel debug.intelxe.sys_flat_ccs once per second (0 off, 1 kernel ready for
+       NVMTL_IGPU_CCS=1 opt-in tests, 2 live opt-in for WindowServer and apps). In Seatbelt-sandboxed GPU processes
+       (Chromium/Electron/Edge GPU Helper, Safari com.apple.WebKit.GPU), sysctlbyname(debug.*) returns EPERM; fall
+       back to IntelXe IOUserClient query (NVMTL_SF_QUERY_IGPU_CCS) once g_dev is up, with zero sysctl spam. */
+    static uint64_t next;
+    static int cached, said = -1, sysctl_denied = 0;
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&lk);
+    if (now < next) {
+        const int r = cached;
+        os_unfair_lock_unlock(&lk);
+        return r;
+    }
+    const int denied = sysctl_denied;
+    os_unfair_lock_unlock(&lk);
+
+    int val = 0, polled = 0, via_ioctl = 0, newly_denied = 0;
+    if (!denied) {
+        int v = 0; size_t sz = sizeof v;
+        if (sysctlbyname("debug.intelxe.sys_flat_ccs", &v, &sz, NULL, 0) == 0) {
+            val = (v >= 2);
+            polled = 1;
+        } else if (errno == EPERM || errno == EACCES) {
+            newly_denied = 1;
+        } else {
+            polled = 1;
+        }
+    }
+    if (denied || newly_denied) {
+        if (g_state == 1 && g_dev && panv_surf_wait && nvmtl_vk_vendor() == 0x8086) {
+            val = (panv_surf_wait(g_dev, 0, NVMTL_SF_QUERY_IGPU_CCS, 0) == VK_SUCCESS);
+            polled = 1;
+            via_ioctl = 1;
+        }
+    }
+    os_unfair_lock_lock(&lk);
+    if (newly_denied) sysctl_denied = 1;
+    if (polled) {
+        next = now + 1000000000ull;
+        cached = val;
+        if (cached != said) {
+            said = cached;
+            nvlog("vk: iGPU flat CCS (%s) -> %s",
+                  via_ioctl ? "ioctl QUERY_IGPU_CCS" : "sysctl debug.intelxe.sys_flat_ccs",
+                  cached ? "ON" : "off");
+        }
+    }
+    const int r = cached;
+    os_unfair_lock_unlock(&lk);
+    return r;
+}
 static VkResult (*panv_vram_cap)(VkDevice, uint32_t *);
 static VkResult (*panv_vram_stage)(VkDevice, struct nvmtl_anv_surface_vram_req *);
 static VkResult (*panv_surf_dirty)(VkDevice, uint32_t, uint32_t, uint32_t);
@@ -1461,6 +1486,7 @@ static int nvmtl_vk_initialize(void)
     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
     g_state = 1;
     (void)nvmtl_vk_sv_ccs_on();   /* register shared Flat-CCS opt-in early (critical for WindowServer reader cap) */
+    if (g_integrated) (void)nvmtl_igpu_ccs_on();   /* resolve sandbox-safe private Flat-CCS via ioctl once g_dev is up */
     nvlog("vk: GPU reset recovery %s", !nvmtl_recover_on() ? "OFF (NVMTL_GPU_RECOVERY=0) - a lost device disables the backend"
           : panv_recover ? "ON - a banned queue is replaced on the same device (nvmtl_anv_device_recover_v1)"
           : "unavailable - the Vulkan driver has no nvmtl_anv_device_recover_v1; a lost device disables the backend");

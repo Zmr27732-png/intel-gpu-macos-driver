@@ -23,7 +23,7 @@
 
 ### 1. Lunar Lake 内核驱动与统一内存（`IntelXe.kext` — M2 / M3 / M4）
 - **集成核显统一内存模型（`-intelxe_allow_lnl`）**：系统内存页表与 LRC、LMEMBAR Stolen DSM 管理、32 项 Xe2 PAT、LNL L3 调优、`clflushopt` + `movnti` 零化常驻系统 BO 池、以及 `XeProbe` 容忍集成核显未初始化 GSM 噪声。
-- **系统内存 Flat-CCS 压缩（`intelxe_sys_flat_ccs=2`）**：开机硬件自检（`XY_CTRL_SURF_COPY_BLT` + `MI_FLUSH_DW_CCS` + PAT 12 压缩回环校验），并通过 16 槽轮转 VA 实现异步 Flat-CCS 清零。
+- **系统内存 Flat-CCS 压缩（`intelxe_sys_flat_ccs=2`）**：开机硬件自检（`XY_CTRL_SURF_COPY_BLT` + `MI_FLUSH_DW_CCS` + PAT 12 压缩回环校验）、16 槽轮转 VA 异步清零，并通过沙盒安全的 `INTELXE_SURFACE_FENCE_QUERY_IGPU_CCS` IOUserClient 查询，使 Seatbelt 沙盒 GPU 进程（Electron / Edge / Chrome / Safari `WebKit.GPU`）在 `sysctlbyname("debug.*")` 返回 `EPERM` 时也能正常启用私有渲染目标 Flat-CCS 压缩。
 - **跨进程零拷贝 `surfvram` 与共享 Tile4 + Flat-CCS 硬件压缩（`intelxe_surfvram=2`、`debug.intelxe.surfvram_ccs=1`）**：在无独立 VRAM 的统一内存核显上打通 `IOSurface` 零拷贝共享、`WindowServer` GuC HIGH 优先级与 **跨进程 Xe2 Tile4 + Flat-CCS 压缩**（`I915_FORMAT_MOD_4_TILED_LNL_CCS` + PAT 12，`XY_BLOCK_COPY_BLT` 透明解压/压缩 CPU page-off/page-on；沙盒安全的 IOUserClient `OPT_IN_SV_CCS` / `QUERY_SV_CCS` 握手，**无需重编 Mesa**，全桌面 Electron/Edge/Chrome/Safari 实时 Tile4 达到 **100% `T4C` 覆盖**，6 层 4K 合成有效带宽提升 **`+28%–43%`**，像素 0 误差；支持运行期 `debug.intelxe.surfvram_ccs=0` 与启动项 `-intelxe_nosurfvramccs` 开关）。
 
 ### 2. Media GT 20.00 全格式视频硬解与硬编（`IntelXe.kext` — M5）

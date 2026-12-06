@@ -11174,6 +11174,11 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 			IOLockUnlock(c->lock);
 			return 0;
 		}
+		if (w->surface_id == 0 && w->timeout_ns == 0 && w->flags == INTELXE_SURFACE_FENCE_QUERY_IGPU_CCS) {
+			if (!gDev->up || !gXePlat) return EOPNOTSUPP;
+			return xeIgpuPrivateCcsAllowed(xePlatformHasVram(gXePlat), gHasFlatCcs, gSysCcsOk, gSysFlatCcs)
+				? 0 : EOPNOTSUPP;
+		}
 		if (w->surface_id != 0 && w->flags == INTELXE_SURFACE_FENCE_QUERY_SV_CCS && w->timeout_ns >= 0) {
 			if (!gDev->up || !svInit()) return EOPNOTSUPP;
 			bool found = false, isCcs = false;

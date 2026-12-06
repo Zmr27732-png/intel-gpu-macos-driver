@@ -68,6 +68,12 @@ static inline bool xeSurfVramCcsAllowed(bool hasVram, bool biosFlatCcsOn, bool s
 	return clientCcsCap && readerCcsCap;
 }
 
+// Whether live iGPU private Flat-CCS is enabled for apps (LNL unified memory, BIOS Flat-CCS on,
+// boot self-test passed, and debug.intelxe.sys_flat_ccs >= 2; mode 1 remains explicit opt-in only).
+static inline bool xeIgpuPrivateCcsAllowed(bool hasVram, bool biosFlatCcsOn, bool sysCcsOk, int sysFlatCcs) {
+	return !hasVram && biosFlatCcsOn && sysCcsOk && sysFlatCcs >= 2;
+}
+
 // Xe2 UNIFIED_COMPRESSION_FORMAT (Bspec 63919 / xe2.xml) for XY_BLOCK_COPY_BLT DW14 Destination Compression Format
 // on compressed Tile4 page-on (decompression on page-off is format-independent per Bspec 58797).
 static inline uint32_t xe2UnifiedCompFormat(uint32_t cpp) {

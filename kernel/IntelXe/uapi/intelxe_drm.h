@@ -76,6 +76,11 @@ struct drm_intelxe_surface_fence_import {
  * with compressed PAT 12 (I915_FORMAT_MOD_4_TILED_LNL_CCS), EOPNOTSUPP if uncompressed/linear, ENOENT if absent and
  * timeout_ns == 0 (reader). For a Tile4 creator, timeout_ns carries the aligned Tile4 byte size (> 0) for budget check. */
 #define INTELXE_SURFACE_FENCE_QUERY_SV_CCS 0x43435332u
+/* Query on DRM_IOCTL_INTELXE_SURFACE_FENCE_WAIT (surface_id == 0, timeout_ns == 0): returns 0 iff live iGPU private
+ * Flat-CCS is enabled (LNL unified memory, BIOS Flat-CCS on, boot self-test passed, debug.intelxe.sys_flat_ccs >= 2),
+ * EOPNOTSUPP otherwise. Lets Seatbelt-sandboxed GPU processes (Chromium/Electron/WebKit) query sys_flat_ccs via the
+ * already-open IntelXe IOUserClient when sysctlbyname("debug.*") returns EPERM. */
+#define INTELXE_SURFACE_FENCE_QUERY_IGPU_CCS 0x43435333u
 struct drm_intelxe_surface_fence_wait {
 	__u32 surface_id;
 	__u32 flags;

@@ -155,6 +155,17 @@ int main() {
 		}
 		check(xeCcsSlotVa(base, kXeCcsSlotCount) == base, "slot index wraps cleanly");
 	}
+	{
+		// Exhaustive truth table for xeIgpuPrivateCcsAllowed (live private Flat-CCS query for sandboxed apps)
+		for (int hv = 0; hv <= 1; hv++)
+		for (int bc = 0; bc <= 1; bc++)
+		for (int ok = 0; ok <= 1; ok++)
+		for (int sf = -1; sf <= 2; sf++) {
+			const bool got = xeIgpuPrivateCcsAllowed(hv != 0, bc != 0, ok != 0, sf);
+			const bool want = !hv && bc && ok && sf >= 2;
+			check(got == want, "xeIgpuPrivateCcsAllowed truth table");
+		}
+	}
 
 	printf("flatccs_test: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;
