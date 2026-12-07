@@ -3114,7 +3114,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(ps, keep, e); });
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)hd {
+    extern int nvmtl_vk_backend_lost(void);
     if (!hd || !hd.size) { nvlog("newHeapWithDescriptor: no size"); return nil; }
+    if (nvmtl_vk_backend_lost()) { nvlog("newHeapWithDescriptor: backend lost"); return nil; }
     NVMTLHeap *h = [NVMTLHeap new];
     h->_dev = self; h->_size = hd.size; h->_used = 0; h->_storage = hd.storageMode; h->_cache = hd.cpuCacheMode; h->_type = hd.type;
     h->_hazard = hd.hazardTrackingMode;

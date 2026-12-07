@@ -379,6 +379,8 @@ extern int gDirect, gDirectIdleUs;   // debug.intelxe.direct, direct_idle_us (xe
 int xeDirectSet(int on);
 // rb7p: boot-arg -intelxe_nowhitelist: 0 = no RING_FORCE_TO_NONPRIV programming (as rb7o); 1 = xe_reg_whitelist.c (default)
 extern int gNonpriv;
+// Meteor Lake (Xe_LPG 12.70/12.71) LRC tuning value for XEHP_L3SQCREG5 (0xb158, L3_PWM_TIMER_INIT_VAL = 0x7f)
+extern uint32_t gMtlL3sqcreg5;
 
 // Locks (IntelXe_start). gDevLock: bring-up, media bring-up, debug steps. gH2gLock/gG2hLock: the two directions of each
 // GuC's CT (primary 0, media 1). gFwLock: forcewake reference counts. gSayLock: the step report and G2H log. gDispLock:

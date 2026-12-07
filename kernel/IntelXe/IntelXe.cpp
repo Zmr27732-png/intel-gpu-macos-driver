@@ -2632,6 +2632,7 @@ void IntelXe::adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t 
 		for (uint32_t i = 0; i < nRegs; i++) out[n++] = {regs[i].off, 0, regs[i].flags, 0};
 	};
 	if (!gt) {
+		const bool isXe2 = !gXePlat || gXePlat->graphicsVerx100 >= 2000;
 		bool firstRC = true;
 		for (uint32_t k = 0; k < gNumEngines; k++) {
 			const XeEngine &e = gEngines[k];
@@ -2642,30 +2643,43 @@ void IntelXe::adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t 
 			r[m++] = {b + 0xc4, kMasked};    // RING_CMD_CCTL
 			r[m++] = {b + 0x98, 0};          // RING_HWSTAM
 			r[m++] = {b + 0x29c, kMasked};   // GFX_MODE
-			r[m++] = {b + 0xd4, kMasked};    // CSFE_CHICKEN1 (CS_PRIORITY_MEM_READ, Wa_16021639441)
-			r[m++] = {b + 0x50, kMasked};    // RING_PSMI_CTL (Wa_16023105232)
+			if (isXe2) {
+				r[m++] = {b + 0xd4, kMasked};    // CSFE_CHICKEN1 (CS_PRIORITY_MEM_READ, Wa_16021639441)
+				r[m++] = {b + 0x50, kMasked};    // RING_PSMI_CTL (Wa_16023105232)
+			}
 			r[m++] = {b + 0x80, 0};          // RING_HWS_PGA (extra_regs)
 			r[m++] = {b + 0xa8, 0};          // RING_IMR (extra_regs)
-			r[m++] = {b + 0x23c, 0};         // RING_IDLEDLY (Wa_16023105232)
+			if (isXe2) r[m++] = {b + 0x23c, 0};   // RING_IDLEDLY (Wa_16023105232)
 			if (firstRC && (e.drmClass == 0 || e.drmClass == 4)) {   // xe_rtp_match_first_render_or_compute
 				firstRC = false;
 				r[m++] = {0x14800, kMasked};            // RCU_MODE: CCS enable
 				if (gNumEngines > 3) r[m++] = {0x14804, kMasked};   // CCS_MODE (extra_regs: more than one CCS)
-				r[m++] = {0xe7c8, steer};               // LSC_CHICKEN_BIT_0 (18032247524, 14019811474)
-				r[m++] = {0xe7cc, steer};               // LSC_CHICKEN_BIT_0_UDW (16025250150, 16018712365, 14018471104)
-				r[m++] = {0xe49c, steer | kMasked};     // ROW_CHICKEN3 (14020338487)
-				r[m++] = {0xe4c4, steer | kMasked};     // TDL_TSL_CHICKEN (13012615864, 14021821874)
-				r[m++] = {0xe48c, steer | kMasked};     // ROW_CHICKEN4 (18034896535)
-				r[m++] = {0xe4f0, steer | kMasked};     // ROW_CHICKEN (16018737384)
-				r[m++] = {0xe530, steer};               // RT_CTRL DIS_NULL_QUERY (tuning)
-				if (dssGroupsDiscontiguous()) r[m++] = {0xe5f4, steer | kMasked};   // rb7p: TDL_CHICKEN (18041344222)
+				if (isXe2) {
+					r[m++] = {0xe7c8, steer};               // LSC_CHICKEN_BIT_0 (18032247524, 14019811474)
+					r[m++] = {0xe7cc, steer};               // LSC_CHICKEN_BIT_0_UDW (16025250150, 16018712365, 14018471104)
+					r[m++] = {0xe49c, steer | kMasked};     // ROW_CHICKEN3 (14020338487)
+					r[m++] = {0xe4c4, steer | kMasked};     // TDL_TSL_CHICKEN (13012615864, 14021821874)
+					r[m++] = {0xe48c, steer | kMasked};     // ROW_CHICKEN4 (18034896535)
+					r[m++] = {0xe4f0, steer | kMasked};     // ROW_CHICKEN (16018737384)
+					r[m++] = {0xe530, steer};               // RT_CTRL DIS_NULL_QUERY (tuning)
+					if (dssGroupsDiscontiguous()) r[m++] = {0xe5f4, steer | kMasked};   // rb7p: TDL_CHICKEN (18041344222)
+				} else {
+					// Meteor Lake (Xe_LPG 12.70/12.71) engine_was (xe_wa.c)
+					r[m++] = {0xe49c, steer | kMasked};     // ROW_CHICKEN3 (14017856879)
+					r[m++] = {0xe5f0, steer | kMasked};     // XEHP_HDC_CHICKEN0 (14015150844)
+					r[m++] = {0xe4f4, steer | kMasked};     // ROW_CHICKEN2 (14020495402)
+				}
 			}
-			if (e.drmClass == 0) r[m++] = {0xe194, steer | kMasked};   // HALF_SLICE_CHICKEN7 (14021402888, render)
-			if (e.drmClass == 0) r[m++] = {b + 0xe0, kMasked};        // rb7p: FF_SLICE_CS_CHICKEN1 (FtrPerCtxtPreemption...)
-			if (gNonpriv) {   // rb7p: RING_FORCE_TO_NONPRIV slots (xe_reg_whitelist_process_engine puts them in reg_sr)
-				uint32_t s[12];
-				const uint32_t ns = engineNonpriv(e.drmClass, s);
-				for (uint32_t i = 0; i < ns; i++) r[m++] = {b + 0x4d0 + 4 * i, 0};
+			if (isXe2) {
+				if (e.drmClass == 0) r[m++] = {0xe194, steer | kMasked};   // HALF_SLICE_CHICKEN7 (14021402888, render)
+				if (e.drmClass == 0) r[m++] = {b + 0xe0, kMasked};        // rb7p: FF_SLICE_CS_CHICKEN1 (FtrPerCtxtPreemption...)
+				if (gNonpriv) {   // rb7p: RING_FORCE_TO_NONPRIV slots (xe_reg_whitelist_process_engine puts them in reg_sr)
+					uint32_t s[12];
+					const uint32_t ns = engineNonpriv(e.drmClass, s);
+					for (uint32_t i = 0; i < ns; i++) r[m++] = {b + 0x4d0 + 4 * i, 0};
+				}
+			} else if (e.drmClass == 0) {
+				r[m++] = {0xe18c, steer | kMasked};   // SAMPLER_MODE (xe_tuning.c: INDIRECT_STATE_BASE_ADDR_OVERRIDE)
 			}
 			engine(e.gucClass, e.phys, r, m);
 		}
@@ -3125,6 +3139,7 @@ void IntelXe::ctDrain(uint32_t gt) {
 // list (xe_guc_ads.c:874-877). Here: once per GT, at its first engine bring-up (gIdledlyDone), never on resume or GT
 // reset; debug.intelxe.step=22 runs it again by hand.
 int gNonpriv = 1;
+uint32_t gMtlL3sqcreg5 = 0;
 struct IdledlyRec {
 	char name[6];
 	uint32_t base, before, after, maxcnt, tsBase;
@@ -3148,7 +3163,7 @@ static bool gIdledlyDone[2];
 uint32_t IntelXe::engineNonpriv(uint16_t drmClass, uint32_t *s) {
 	constexpr uint32_t RD = 1u << 28, DENY = 1u << 30, RANGE_4 = 1u;   // ACCESS_RW is 0
 	uint32_t n = 0;
-	if (drmClass == 0) {
+	if (drmClass == 0 && (!gXePlat || gXePlat->graphicsVerx100 >= 2000)) {
 		s[n++] = 0x6210;   // FF_MODE (Wa_14024997852)
 		s[n++] = 0x62a8;   // VFLSKPD (Wa_14024997852)
 	}
@@ -3440,10 +3455,22 @@ int IntelXe::firstBatchSetupOnly() {
 		// rb7p: 18041344222 (xe_wa.c:394, engine_was: GRAPHICS_VERSION_RANGE(2001, 3000), first render or compute engine,
 		// xe_rtp_match_gt_has_discontiguous_dss_groups): TDL_CHICKEN EUSTALL_PERF_SAMPLING_DISABLE (MCR 0xe5f4 bit 5, masked)
 		if (dssGroupsDiscontiguous()) masked(0xe5f4, 1u << 5);
+	} else if (gXePlat && gXePlat->platform == XE_METEORLAKE) {
+		// Linux xe_wa.c gt_was / engine_was and xe_tuning.c engine_tunings / lrc_tunings for Xe_LPG (12.70/12.71):
+		auto setBits = [&](uint32_t r, uint32_t b) { wr(r, rd(r) | b); };
+		auto masked = [&](uint32_t r, uint32_t b) { wr(r, b << 16 | b); };
+		setBits(0xcf30, 1u << 3);                         // COMP_MOD_CTRL FORCE_MISS_FTLB (Wa_14018575942)
+		setBits(0x8718, 1u << 23);                        // SQCNT1 ENFORCE_RAR (Wa_22016670082)
+		masked(0xe49c, 1u << 9);                          // ROW_CHICKEN3 DIS_FIX_EOT1_FLUSH (Wa_14017856879)
+		masked(0xe5f0, 1u << 3);                          // XEHP_HDC_CHICKEN0 DIS_ATOMIC_CHAINING_TYPED_WRITES (Wa_14015150844)
+		masked(0xe4f4, 1u << 1);                          // ROW_CHICKEN2 DISABLE_TDL_SVHS_GATING (Wa_14020495402)
+		masked(0xe18c, 1u << 0);                          // SAMPLER_MODE INDIRECT_STATE_BASE_ADDR_OVERRIDE (xe_tuning.c)
+		gMtlL3sqcreg5 = (rd(0xb158) & ~0x3ffu) | 0x7fu;   // XEHP_L3SQCREG5 L3_PWM_TIMER_INIT_VAL = 0x7f (xe_tuning.c)
+		wr(0xb158, gMtlL3sqcreg5);
 	}
 	// rb7p: hw_engine_init's adjust_idledly ("Ensure IDLEDLY is lower than MAXCNT", xe_hw_engine.c:724-725), after
-	// the engine's reg_sr and RING_HWS_PGA as there; probe only (see adjustIdledly)
-	if (!gIdledlyDone[0]) {
+	// the engine's reg_sr and RING_HWS_PGA as there; probe only (see adjustIdledly; Xe2+ Wa_16023105232/14025941587)
+	if (isXe2 && !gIdledlyDone[0]) {
 		adjustIdledlyAll(0, true);
 		gIdledlyDone[0] = true;
 	}

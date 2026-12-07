@@ -3640,6 +3640,22 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			ring[n++] = 0x7304;                  // COMMON_SLICE_CHICKEN3
 			ring[n++] = (1u << 13) * 0x10001;    // DISABLE_STATE_CACHE_PERF_FIX (masked)
 		}
+	} else if (eng->drmClass == 0 && isMtlPlat()) {
+		// Linux xe_wa.c lrc_was / xe_tuning.c lrc_tunings for Xe_LPG (12.70/12.71) render:
+		const uint32_t lri[][2] = {
+			{0x7044, (1u << 5) * 0x10001},    // XEHP_PSS_CHICKEN FD_END_COLLECT (Wa_14019877138)
+			{0x7004, (1u << 11) * 0x10001},   // CACHE_MODE_1 MSAA_OPTIMIZATION_REDUC_DISABLE (Wa_18019271663)
+		};
+		const uint32_t nRegs = gMtlL3sqcreg5 ? 3u : 2u;
+		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(nRegs);
+		for (auto &r : lri) {
+			ring[n++] = r[0];
+			ring[n++] = r[1];
+		}
+		if (gMtlL3sqcreg5) {
+			ring[n++] = 0xb158;           // XEHP_L3SQCREG5 L3_PWM_TIMER_INIT_VAL = 0x7f
+			ring[n++] = gMtlL3sqcreg5;
+		}
 	}
 	if (n & 1) ring[n++] = MI_NOOP;
 	q->tail = n * 4;
@@ -3880,11 +3896,15 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 	if (jt) jtSrm(dw, n, jt + 8);
 	dw[n++] = MI_ARB_ON_OFF;                   // MI_ARB_DISABLE
 	if (rc) {
-		// emit_render_cache_flush: on Xe2 also the untyped dataport (LSC) flush, which HDC_PIPELINE_FLUSH no longer
-		// implies from MTL on; CS_STALL holds the command streamer until the flush has completed
+		// Linux xe_ring_ops.c emit_render_cache_flush:
+		//  - Wa_14016712196 (GRAPHICS_VERSION_RANGE(1270, 1274)): standalone DEPTH_CACHE_FLUSH before render flush.
+		//  - PC0_UNTYPED_DP_FLUSH is only reliable from Xe2 onward (GRAPHICS_VERx100 >= 2000); omit on MTL 12.7x!
+		if (isMtlPlat() && !compute)
+			n = pipeControl(dw, n, 0, PC_DEPTH_FLUSH, 0x34 * 4, 0);
 		uint32_t f1 = PC_TILE_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_FLUSH_EN | PC_CS_STALL;
 		if (compute) f1 &= ~PC_3D_ENGINE;
-		n = pipeControl(dw, n, PC0_HDC_FLUSH | PC0_UNTYPED_DP_FLUSH, f1, 0, 0);
+		const uint32_t f0 = PC0_HDC_FLUSH | (isXe2Plat() ? PC0_UNTYPED_DP_FLUSH : 0);
+		n = pipeControl(dw, n, f0, f1, 0, 0);
 		if (jt) jtSrm(dw, n, jt + 12);
 		if (postG) post();
 		else if (hasUf) ufence();
@@ -4218,7 +4238,7 @@ static bool dsSubmit(XeQueue *q, uint64_t batch, uint32_t seq, const XeUfence *u
 	gDsLastQ[ci] = q;
 	gDsLastNs[ci] = q->dsLastNs = nowNs();
 	const uint32_t done = seqnoOf(q->slot);
-	uint32_t sdw[48];
+	uint32_t sdw[56];
 	const uint32_t m = dsSlot(q, seq + 1, sdw);
 	if (!gDirect || seq + 1 == 0 || q->tdr || q->lrOff || gResetting || gSuspended || gWedged || seq - done >= 255 ||
 		!dsRoom(q, m, done)) {
@@ -4259,7 +4279,7 @@ static bool dsEnter(XeQueue *q, const uint32_t *dw, uint32_t n, uint32_t seq, ui
 	const uint32_t done = seqnoOf(q->slot);
 	if (seq - done >= 255 || (q->dsEntry && (int32_t)(done - q->dsEndSeq) < 0)) return false;
 	if (!dsEntryGet(q)) return false;
-	uint32_t sdw[48];
+	uint32_t sdw[56];
 	const uint32_t m = dsSlot(q, seq + 1, sdw);
 	if (!ringRoom(q, n + m)) return false;
 	dsMboxSet(q, seq);   // the slot waits for its job
@@ -4369,7 +4389,7 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 }
 
 static bool queueEmit(XeQueue *q, uint64_t batch, uint32_t seq, const XeUfence *uf = nullptr, uint32_t tlbWait = 0) {
-	uint32_t dw[64];   // jobDwords: at most 55 (render with job timing and a user fence), 60 with a TLB wait (tlbinring)
+	uint32_t dw[80];   // jobDwords: at most 55 (+6 Wa_14016712196 on MTL, +5 TLB wait)
 	return queueEmitEx(q, batch, nullptr, 0, seq, dw, uf, tlbWait);
 }
 
@@ -4427,7 +4447,7 @@ static void queueBan(XeQueue *q) {
 static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uint32_t *inl = nullptr, uint32_t nInl = 0,
 	uint32_t extraFlush = 0) {
 	int err = 0;
-	const uint32_t cap = 64 + nInl;
+	const uint32_t cap = 80 + nInl;
 	auto *dw = static_cast<uint32_t *>(IOMalloc(cap * 4));
 	if (!dw) return ENOMEM;
 	IOLockLock(gSchedLock);
