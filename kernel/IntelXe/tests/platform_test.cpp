@@ -114,8 +114,9 @@ int main() {
 		const XePlatformDesc &d = kXePlatforms[i];
 		const bool g31 = d.platform == XE_BATTLEMAGE && !d.subplatform;
 		const bool lnl = d.platform == XE_LUNARLAKE;
+		const bool mtl = d.platform == XE_METEORLAKE && same(d.name, "MTL");
 		CHECK(!d.supported || !d.testerBootArg, "%s: supported and a tester boot-arg", d.name);
-		CHECK(!d.testerBootArg == !(g31 || lnl), "%s: only BMG-G31 and LNL have a tester boot-arg", d.name);
+		CHECK(!d.testerBootArg == !(g31 || lnl || mtl), "%s: only BMG-G31, LNL and MTL have a tester boot-arg", d.name);
 		CHECK(!d.testerBootArg || (d.testerBootArg[0] != '-' && strstr(d.missing, d.testerBootArg)),
 			"%s: tester boot-arg %s (no leading '-'), named in the refusal line", d.name, d.testerBootArg);
 	}

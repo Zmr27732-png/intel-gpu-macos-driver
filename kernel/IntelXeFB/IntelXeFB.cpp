@@ -604,6 +604,9 @@ private:
 	uint32_t fDataMBoot = 0, fDataNBoot = 0, fLinkMBoot = 0, fLinkNBoot = 0, fLinetimeBoot = 0;
 	int fPipe = -1;
 	bool fIsLnl = false;              // Lunar Lake (xe2lpd, 8086:6420/64a0/64b0): adopt-only GOP stolen mode
+	bool fIsMtl = false;              // Meteor Lake (display 14.00, 8086:7d40/7d45/7d55/7d60/7dd5): adopt-only GOP stolen mode
+	bool fIsIgfx = false;             // fIsLnl || fIsMtl: integrated GPU unified-memory sysmem scanout + cursor
+	uint64_t igfxPteFlags() const { return fIsMtl ? (1ull | (3ull << 52)) : (1ull | (1ull << 53)); }
 	uint32_t fLastFrame = 0;
 	bool fVblLocked = false;          // the timer follows the pipe's vblank timestamps
 	volatile bool fBlanked = false;   // display asleep: the plane is off (read by the VBL and cursor paths)
@@ -653,7 +656,7 @@ private:
 	void slotPtes(const Slot &sl, uint32_t g) {
 		// On LNL (integrated), scan-out buffers live in system memory: GGTT PTE has PRESENT + PAT 2 (WB 2-way coherent,
 		// bit 53), NO DM bit; pteW() applies Wa_22019338487 automatically on LNL.
-		const uint64_t fl = fIsLnl ? (1ull | (1ull << 53)) : fPteFlags;
+		const uint64_t fl = fIsIgfx ? igfxPteFlags() : fPteFlags;
 		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, (sl.dpa + off) | fl); return; }
 		uint64_t at = 0;
 		for (uint32_t k = 0; k < sl.nRuns && at < sl.size; k++)
@@ -943,7 +946,7 @@ private:
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
-		if (off && gDpms && fAux && !fIsLnl) {
+		if (off && gDpms && fAux && !fIsIgfx) {
 			int r = linkAction(IntelXeLink::kPowerDown);
 			fDpmsDown = r == 0;
 			FBLOG("dpms: output %s (%d)", r ? "NOT powered down" : "powered down", r);
@@ -1152,7 +1155,7 @@ public:
 		return ((IntelXeFramebuffer *)ctx)->dpcd(addr, buf, len, write);
 	}
 	int linkAction(int action) {
-		if (fIsLnl) return -1;   // IntelXeLink is BMG C20 PHY only; LNL runs adopt-only GOP mode
+		if (fIsIgfx) return -1;   // IntelXeLink is BMG C20 PHY only; integrated GPUs run adopt-only GOP mode
 		if (!fRegs || fPipe < 0) return -1;
 		if (!fAux) { FBLOG("link: no AUX channel answered at start (no EDID), nothing to train over"); return -1; }
 		dispLock();
@@ -1664,7 +1667,7 @@ public:
 		if (!value) return kIOReturnBadArgument;
 		switch (attr) {
 		case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-		case kConnectionFlags: *value = fIsLnl ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   // LNL eDP is a built-in panel
+		case kConnectionFlags: *value = fIsIgfx ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   // eDP built-in panel
 		case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
 		case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
 			*value = 0x00000002; return kIOReturnSuccess;
@@ -2322,15 +2325,15 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		slotPtes(sl, g);
 		(void)pte(g + (uint32_t)(size - 0x1000));   // posting read: the PTEs are in before the plane can be armed with them
 		// the thumbnail's view (contiguous VRAM buffers inside the BAR2 window only; otherwise it shows the firmware surface)
-		if (!fIsLnl && !sl.nRuns && sl.dpa + size <= fBarLen)
+		if (!fIsIgfx && !sl.nRuns && sl.dpa + size <= fBarLen)
 			if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + sl.dpa, (IOPhysicalLength)size)) { sl.cpu = m->map(kIOMapWriteCombineCache); m->release(); }
 		r->ggtt = g; r->gen = sl.gen;
 		const uint32_t nr = sl.nRuns ? sl.nRuns : 1;
 		dispUnlock();
 		static uint32_t logs;
 		if (logs++ < 12) FBLOG("scan-out slot %d: GGTT 0x%x -> %s 0x%llx (%llu KB in %u run%s) %ux%u pitch %u, PTE bits 0x%llx", i, g,
-		                       fIsLnl ? "SYSMEM" : "VRAM", sl.dpa, size >> 10, nr, nr == 1 ? "" : "s", r->width, r->height, r->pitch,
-		                       fIsLnl ? (1ull | (1ull << 53)) : fPteFlags);
+		                       fIsIgfx ? "SYSMEM" : "VRAM", sl.dpa, size >> 10, nr, nr == 1 ? "" : "s", r->width, r->height, r->pitch,
+		                       fIsIgfx ? igfxPteFlags() : fPteFlags);
 		return kIOReturnSuccess;
 	}
 	case 1: {   // unmap
@@ -2429,7 +2432,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 void IntelXeFramebuffer::vrrProbeCaps()
 {
 	fVrrCapable = false;
-	if (fIsLnl || !fVrrAllowed) return;
+	if (fIsIgfx || !fVrrAllowed) return;
 	if (!fEdidParse) { FBLOG("vrr: no EDID, not capable"); return; }
 	// drm_edid.c:6504 drm_get_monitor_range (v10m, fb/IntelXeEdid.cpp): EDID 1.4, continuous frequency, a range limits
 	// descriptor of the "range limits only" kind; min/max vertical rate with the 1.4 offset flags. v10l read the first
@@ -3082,11 +3085,10 @@ bool IntelXeFramebuffer::cursorSysAlloc()
 
 void IntelXeFramebuffer::cursorWritePtes()
 {
-	if (fIsLnl) {
-		// Same GGTT PTE flags as slotPtes() on LNL: PRESENT + PAT 2 (bit 53), no DM bit; pteW applies Wa_22019338487.
-		constexpr uint64_t kLnlPteFlags = 1ull | (1ull << 53);
+	if (fIsIgfx) {
+		const uint64_t fl = igfxPteFlags();
 		for (uint32_t i = 0; i < intelxecursor::kCurPages; i++)
-			pteW(kCurGgtt + i * 0x1000u, fCurPages[i] | kLnlPteFlags);
+			pteW(kCurGgtt + i * 0x1000u, fCurPages[i] | fl);
 		(void)pte(kCurGgtt + kCurBytes - 0x1000u);
 		return;
 	}
@@ -3096,14 +3098,14 @@ void IntelXeFramebuffer::cursorWritePtes()
 
 bool IntelXeFramebuffer::cursorInit()
 {
-	if (!fCurAllowed || fPipe < 0 || !fRegs || (!fIsLnl && !fBarLen)) return false;
+	if (!fCurAllowed || fPipe < 0 || !fRegs || (!fIsIgfx && !fBarLen)) return false;
 	const int p = fPipe;
-	if (!fIsLnl && kCurDpa + kCurBytes > fBarLen) { FBLOG("cursor: VRAM 0x%llx is past the BAR2 window", kCurDpa); return false; }
+	if (!fIsIgfx && kCurDpa + kCurBytes > fBarLen) { FBLOG("cursor: VRAM 0x%llx is past the BAR2 window", kCurDpa); return false; }
 	if (rd(CURCNTR(p)) & 0x27) { FBLOG("cursor: CURCNTR 0x%08x already on (firmware?), not taken", rd(CURCNTR(p))); return false; }
 	for (uint32_t off = 0; off < kCurBytes; off += 0x1000) {
 		const uint64_t e = pte(kCurGgtt + off);
 		// our own mapping from before a warm reboot (the GGTT lives in VRAM and survives it) is not someone else's
-		if (fCurOwned < 1 && (e & 1) && e != ~0ull && (fIsLnl || (e & kPteAddr) != kCurDpa + off)) {
+		if (fCurOwned < 1 && (e & 1) && e != ~0ull && (fIsIgfx || (e & kPteAddr) != kCurDpa + off)) {
 			FBLOG("cursor: GGTT 0x%x already mapped (pte 0x%llx)", kCurGgtt + off, e);
 			return false;
 		}
@@ -3119,8 +3121,8 @@ bool IntelXeFramebuffer::cursorInit()
 	fCurImgLock = IOLockAlloc();
 	fCurSrc = (uint32_t *)IOMalloc(kCurBytes);
 	bool own = false;
-	if (fIsLnl) {
-		if (!fCurLock || !fCurImgLock || !fCurSrc || !cursorSysAlloc()) { FBLOG("cursor: no memory (LNL)"); return false; }
+	if (fIsIgfx) {
+		if (!fCurLock || !fCurImgLock || !fCurSrc || !cursorSysAlloc()) { FBLOG("cursor: no memory (iGPU)"); return false; }
 	} else {
 		own = cursorBufferAlloc(&fCurDpa, &fCurBo, &fCurMap);
 		if (!own) {
@@ -4287,10 +4289,15 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (!fPCI) return false;
 	const uint16_t devId = fPCI->configRead16(kIOPCIConfigDeviceID);
 	fIsLnl = (devId == 0x6420 || devId == 0x64a0 || devId == 0x64b0);
+	fIsMtl = (devId == 0x7d40 || devId == 0x7d45 || devId == 0x7d55 || devId == 0x7d60 || devId == 0x7dd5);
+	fIsIgfx = fIsLnl || fIsMtl;
 	char dummy[8];
 	if (fIsLnl) {
 		fVrrAllowed = false; fPipeBAllowed = false;
 		FBLOG("Lunar Lake (8086:%04x): adopt-only GOP mode (Xe2_LPD AUX EDID + scaling + LRR + HiDPI + pipe gamma + sysmem flips + hw cursor, no C20 modeset)", devId);
+	} else if (fIsMtl) {
+		fVrrAllowed = false; fPipeBAllowed = false;
+		FBLOG("Meteor Lake (8086:%04x): adopt-only GOP mode (Display 14.00 AUX EDID + scaling + HiDPI + pipe gamma + sysmem flips + hw cursor, no C20 modeset)", devId);
 	}
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_noscale", dummy, sizeof(dummy))) { fScaling = false; FBLOG("scaled modes off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_norates", dummy, sizeof(dummy))) { fRates = false; FBLOG("other refresh rates off by boot-arg"); }
@@ -4298,7 +4305,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nogamma", dummy, sizeof(dummy))) { fGammaAllowed = false; FBLOG("pipe gamma off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_novrr", dummy, sizeof(dummy))) { fVrrAllowed = false; FBLOG("VRR off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nohwcursor", dummy, sizeof(dummy))) { fCurAllowed = false; FBLOG("hardware cursor off by boot-arg"); }
-	if (!fIsLnl) {
+	if (!fIsIgfx) {
 		char nv[8];
 		if (intelxeBootArg("IntelXeFB", "-intelxefb_pipeb", dummy, sizeof(dummy)) || (nvramRead("intelxefb-pipeb", nv, sizeof nv) && nv[0] == '1')) {
 			fPipeBAllowed = true;
@@ -4306,7 +4313,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		}
 	}
 	int vrrBoot = gVrrDefault;
-	if (!fIsLnl && intelxeBootArg("IntelXeFB", "intelxefb_vrr", &vrrBoot, sizeof(vrrBoot))) FBLOG("intelxefb_vrr=%d by boot-arg", vrrBoot);
+	if (!fIsIgfx && intelxeBootArg("IntelXeFB", "intelxefb_vrr", &vrrBoot, sizeof(vrrBoot))) FBLOG("intelxefb_vrr=%d by boot-arg", vrrBoot);
 	fPCI->setMemoryEnable(true);
 	fMMIO = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	IODeviceMemory *ap = fPCI->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -4512,7 +4519,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fHpdCall) { thread_call_cancel(fHpdCall); while (!thread_call_free(fHpdCall)) { thread_call_cancel(fHpdCall); IOSleep(5); } fHpdCall = nullptr; }
 	if (fHpdReenableCall) { thread_call_cancel(fHpdReenableCall); while (!thread_call_free(fHpdReenableCall)) { thread_call_cancel(fHpdReenableCall); IOSleep(5); } fHpdReenableCall = nullptr; }
 	if (fRegs && !fIsLnl && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
-	if (fRegs && fPipe >= 0 && !fIsLnl) { dispLock(); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
+	if (fRegs && fPipe >= 0 && !fIsIgfx) { dispLock(); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
 	if (fCurReady) {   // cursor plane off (and its DDB/watermark back to the firmware's zero), then its GGTT window goes
 		cursorPark(true);
 		wr(CUR_WM(fPipe, 0), 0);
@@ -4796,7 +4803,7 @@ void IntelXeFramebuffer::buildModes()
 	pn.hsyncStart = fHSS; pn.hsyncEnd = fHSE; pn.vsyncStart = fVSS; pn.vsyncEnd = fVSE;
 	pn.vrr = fVrrCapable && fVrrAllowed; pn.vrrMin = (int)fVrrMinHz; pn.vrrMax = (int)fVrrMaxHz;
 	// On LNL with HiDPI on, let GPU-scaled Retina HiDPI modes own scaled sizes (avoiding hardware PS_CTRL scaler throttling).
-	pn.scaling = (fIsLnl && gHidpi) ? false : fScaling;
+	pn.scaling = (fIsIgfx && gHidpi) ? false : fScaling;
 	pn.rates = fRates; pn.commonRates = fCommonRates; pn.maxVtotal = 8192;
 	pn.edid = fEdidParse;
 	if (fEdidParse && fEdidParse->count) {
@@ -6115,8 +6122,8 @@ int IntelXeFramebuffer::pmInfo(char *b, int n)
 	                (int)fEvWillPowerOff, fPmFallbacks, fPmRecovers, fPmGuardHits, gPmGuard ? "on" : "off", fPmTest,
 	                fSuspends, fResumes, fResumeFails, fWakeColorCtl, fWakeCscMode, fWakeGammaMode, fWakePlaneCtl,
 	                (fPipe >= 0 && fRegs) ? rd(PLANE_COLOR_CTL(fPipe)) : 0u,
-	                fIsLnl ? fCurPages[0] : fCurDpa,
-	                fIsLnl ? "LNL sysmem" : (fCurBo ? "IntelXe.kext display buffer" : "fixed fallback"), fL2Flushes, fL2Fails,
+	                fIsIgfx ? fCurPages[0] : fCurDpa,
+	                fIsIgfx ? (fIsMtl ? "MTL sysmem" : "LNL sysmem") : (fCurBo ? "IntelXe.kext display buffer" : "fixed fallback"), fL2Flushes, fL2Fails,
 	                fCurRenders, fCurFnv, fCurW[0], fCurW[1], fCurW[2], fCurW[3],
 	                cr(CURCNTR), cr(CURBASE), cr(0x700ACu), cr(CURPOS), cr(CUR_BUF_CFG), cr(CUR_WM_0), cr(0x700A4u), cr(CUR_FBC_CTL),
 	                fRegs ? (unsigned long long)pte(kCurGgtt) : 0ull, fRegs ? (unsigned long long)pte(kCurGgtt + 63 * 0x1000) : 0ull);

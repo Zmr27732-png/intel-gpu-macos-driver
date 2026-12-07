@@ -28,6 +28,7 @@ static constexpr uint32_t MEDIA_GT_GSI_OFFSET = 0x380000;
 static constexpr uint32_t FORCEWAKE_ACK_RENDER = 0xd84;
 static constexpr uint32_t FORCEWAKE_ACK_GT_MTL = 0xdfc;    // Xe2 GT domain ack (graphics_verx100 >= 1270)
 static constexpr uint32_t GLOBAL_MOCS0 = 0x4000;           // XEHP_GLOBAL_MOCS(i), MCR, multicast write
+static constexpr uint32_t LNCFCMOCS0 = 0xb020;             // XEHP_LNCFCMOCS(i), MCR (MTL L3CC MOCS)
 static constexpr uint32_t PAT_ATS = 0x47fc, PAT_PTA = 0x4820;
 static constexpr uint32_t GUC_STATUS = 0xc000;             // AUTH 31:30, MIA 18:16, UKERNEL 15:8, BOOTROM 7:1
 static constexpr uint32_t BOOT_HASH_CHK = 0xc010, GUC_HEADER_INFO = 0xc014;
@@ -38,6 +39,7 @@ static constexpr uint32_t UOS_RSA_SCRATCH0 = 0xc200;
 static constexpr uint32_t DMA_ADDR_0_LOW = 0xc300, DMA_ADDR_0_HIGH = 0xc304, DMA_ADDR_1_LOW = 0xc308, DMA_ADDR_1_HIGH = 0xc30c;
 static constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314;
 static constexpr uint32_t DMA_GUC_WOPCM_OFFSET = 0xc340;   // OFFSET 31:14, VALID bit 0
+static constexpr uint32_t GUC_TLB_INV_CR = 0xcee8;         // pre-Xe2 GGTT TLB invalidation register
 static constexpr uint32_t PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
 static constexpr uint32_t XELP_EU_ENABLE = 0x9134;
 static constexpr uint32_t XELP_GT_GEOMETRY_DSS_ENABLE = 0x913c;
@@ -266,6 +268,8 @@ public:
 	bool mediaOn() { return mCtOn; }
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
+	uint16_t gfxVerx100 {0};   // primary GT GMD_ID arch*100 + release (e.g. 1271 on MTL 7D55)
+	uint8_t gfxRev {0};        // primary GT GMD_ID stepping (bits 5:0)
 	uint8_t mediaRev {0};  // media GT GMD_ID stepping (bits 5:0), reported by DRM_XE_DEVICE_QUERY_GT_LIST
 	bool mediaUp();
 	bool mediaWake(bool on);
@@ -305,8 +309,14 @@ static constexpr uint32_t fwG = 0x800000, adsG = 0x900000, ctG = 0x1400000, misc
 static constexpr uint32_t hwspOff = 0, targetOff = 0x1000;                             // inside misc
 static constexpr uint32_t ringSize = 0x4000, lrcSize = 0x2000;                         // copy class: PPHWSP + 1 page
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
-// contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
+// contexts per GuC class (xe_gt_lrc_size: copy 8 KB; render 16 KB / compute 12 KB on Xe2, 56 KB each on MTL/Xe_LPG).
 static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0xe000, miscSize = 0x11000;
+static inline uint32_t xeGoldenCcsOff(const XePlatformDesc *p) {
+	return (p && p->graphicsVerx100 && p->graphicsVerx100 < 2000) ? 0x18000u : goldenCcsOff;
+}
+static inline uint32_t xeMiscSize(const XePlatformDesc *p) {
+	return (p && p->graphicsVerx100 && p->graphicsVerx100 < 2000) ? 0x26000u : miscSize;
+}
 
 // The primary GT's engines (xe_hw_engine.c engine_infos) this driver drives.
 struct XeEngine {

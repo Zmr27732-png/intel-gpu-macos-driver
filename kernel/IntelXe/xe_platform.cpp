@@ -138,8 +138,9 @@ constexpr XePlatformDesc mtl(uint16_t gfx) {   // mtl_desc (MTL and ARL)
 	d.gscMajor = 102;
 	d.gscMinor = 1;
 	d.dmcFw = "i915/mtl_dmc.bin";   // display 14.00
-	d.missing = "Xe_LPG integrated (12.70): integrated memory path (no VRAM/BAR2), xelpg PAT (5) / MTL MOCS (uc 9), "
-		"MTL LRC images and workarounds, GSC proxy for HuC, i915 GuC 70.53";
+	d.missing = "Xe_LPG integrated (12.70/12.71): experimental M2-M3 integrated memory, 3-level PPGTT, xelpg PAT/MOCS, "
+		"MTL LRC, and Display 14.00 adopt-only GOP mode; still missing Media GT/GSC/HuC; to try it boot with -intelxe_allow_mtl";
+	if (gfx) d.testerBootArg = "intelxe_allow_mtl";
 	return mediaXelpmp(graphicsXelpg(d));
 }
 constexpr XePlatformDesc lnl() {   // lnl_desc

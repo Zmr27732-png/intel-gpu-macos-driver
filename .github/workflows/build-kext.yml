@@ -1,4 +1,4 @@
-name: Build & Package IntelXe (LNL)
+name: Build & Package IntelXe (LNL + MTL)
 
 on:
   workflow_dispatch:
@@ -20,8 +20,10 @@ on:
   push:
     branches:
       - lnl-130v
+      - mtl-7d55
     tags:
       - 'v*-lnl*'
+      - 'v*-mtl*'
 
 permissions:
   contents: write
@@ -56,7 +58,7 @@ jobs:
           set -euo pipefail
           # Pin LINUX_FIRMWARE_REF to 20261019 (same tag as probe-guc.sha256): linux-firmware main
           # moved past GuC 70.72.1, which otherwise fails bmg_guc_70.bin sha256 verification.
-          LINUX_FIRMWARE_REF=20261019 sh firmware/fetch.sh --probe lnl
+          LINUX_FIRMWARE_REF=20261019 sh firmware/fetch.sh --probe lnl mtl
 
           fetch_lnl_media() {
             local name="$1" want="$2" ref="20261019" dst="firmware/$1"

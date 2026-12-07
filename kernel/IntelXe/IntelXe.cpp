@@ -1087,6 +1087,11 @@ bool IntelXe::start(IOService *provider) {
 	// 20.00 (VCS0 H.264/AV1/VP9 without HuC/GSC; -intelxe_novideo disables it), other untested iGPUs stay off unless
 	// opted in with intelxe_video=1.
 	if (!plat->hasUsm) gUsm = 0;
+	if (!plat->hasAsid) gRangeInval = 0;
+	if (!xePlatformSysCcs(plat)) {
+		gSysFlatCcs = 0;
+		gSurfVramCcs = 0;
+	}
 	if (!plat->isDgfx) {
 		gLrcVram = 0;
 		if (plat->platform != XE_LUNARLAKE) gVideoWanted = 0;
@@ -1186,6 +1191,11 @@ bool IntelXe::start(IOService *provider) {
 		{0x64a0, "Intel Arc 130V Graphics"},
 		{0x64b0, "Intel Arc 140V Graphics"},
 		{0x6420, "Intel Arc Graphics"},
+		{0x7d55, "Intel Arc Graphics"},
+		{0x7d45, "Intel Graphics"},
+		{0x7d40, "Intel Graphics"},
+		{0x7d60, "Intel Graphics"},
+		{0x7dd5, "Intel Graphics"},
 	};
 	const char *model = "Intel Arc Graphics";   // an id without a product name (Linux and Mesa name none for it)
 	for (const auto &m : kModels)
@@ -1798,6 +1808,26 @@ void IntelXe::gucStatus(uint32_t gt) {
 // The media GT takes the same tables as plain registers at +0x380000 (xe2_pat_ops program_media = program_pat with
 // pat_media_pta = xe2_pat_pta on dGFX; regs_are_mcr false for media < 20, uc_index 3).
 void IntelXe::programPatMocs(uint32_t gt) {
+	if (gXePlat && gXePlat->platform == XE_METEORLAKE) {
+		// Linux xe_pat.c xelpg_pat_table (5 entries): L4_POLICY 3:2 (0=WB, 1=WT, 3=UC), COH_MODE 1:0 (0=NONE, 2=1WAY, 3=2WAY)
+		static const uint32_t xelpgPat[5] = {0x0, 0x4, 0xc, 0x2, 0x3};
+		for (int i = 0; i < 5; i++) wr(gt + patReg(i), xelpgPat[i]);
+		// Linux xe_mocs.c mtl_mocs_desc (16 entries, unused_entries_index = 1):
+		// GLOBAL_MOCS: IG_PAT (bit 8) | L4_POLICY (3:2: 0=WB, 1=WT, 3=UC)
+		static const uint32_t mtlGlob[16] = {
+			0x000, 0x100, 0x100, 0x10c, 0x100, 0x10c, 0x100, 0x10c,
+			0x100, 0x10c, 0x100, 0x100, 0x100, 0x100, 0x104, 0x100,
+		};
+		for (int i = 0; i < 16; i++) wr(gt + GLOBAL_MOCS0 + i * 4, mtlGlob[i]);
+		// LNCFCMOCS (L3CC): L3_LKUP (bit 7 = 0x80) | L3_GLBGO (bit 6 = 0x40) | L3_CACHEABILITY (5:4: 1=UC=0x10, 3=WB=0x30)
+		static const uint16_t mtlL3cc[16] = {
+			0x0b0, 0x0b0, 0x090, 0x090, 0x0d0, 0x0d0, 0x010, 0x010,
+			0x050, 0x050, 0x0b0, 0x0b0, 0x0b0, 0x0b0, 0x0b0, 0x050,
+		};
+		for (int i = 0; i < 8; i++)
+			wr(gt + LNCFCMOCS0 + i * 4, (uint32_t)mtlL3cc[2 * i] | ((uint32_t)mtlL3cc[2 * i + 1] << 16));
+		return;
+	}
 	#define XE2_PAT(np, comp, clos, l3, l4, coh) ((np) << 10 | (comp) << 9 | (clos) << 6 | (l3) << 4 | (l4) << 2 | (coh))
 	static const uint32_t pat[32] = {
 		XE2_PAT(0, 0, 0, 0, 3, 0), XE2_PAT(0, 0, 0, 0, 3, 2), XE2_PAT(0, 0, 0, 0, 3, 3), XE2_PAT(0, 0, 0, 3, 3, 0),
@@ -1942,6 +1972,7 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 	int err = rec.dma.n || rec.dma.map(mem) ? 0 : EFAULT;
 	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(bar0->getVirtualAddress() + 0x800000);
 	const bool wa22019338487 = gXePlat && gXePlat->mediaVerx100 == 2000;
+	const uint64_t ggttPatWb = (gXePlat && gXePlat->platform == XE_METEORLAKE) ? (3ull << 52) : (1ull << 53);
 	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
 		uint64_t pa = 0, run = 0;
 		if (!rec.dma.lookup(off, &pa, &run) || (pa & 0xfff) || pa >= xePlatformDmaLimit(gXePlat)) {
@@ -1949,7 +1980,7 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 			err = EFAULT;
 			break;
 		}
-		gsm[(ggtt + off) >> 12] = pa | 1 | (1ull << 53);
+		gsm[(ggtt + off) >> 12] = pa | 1 | ggttPatWb;
 		if (wa22019338487 && ++ggttWrites % 63 == 0) {
 			wr(MEDIA_GT_GSI_OFFSET + GMD_ID, 0);
 			ggttWrites = 0;
@@ -2029,8 +2060,12 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 // window reused by the next queue on that slot, a scan-out range).
 void IntelXe::ggttInvalidate(uint32_t gt) {
 	const bool fw = forcewake(true, gt);
-	wr(gt + PVC_GUC_TLB_INV_DESC1, 1u << 6);
-	wr(gt + PVC_GUC_TLB_INV_DESC0, 1u << 0);
+	if (gXePlat && gXePlat->graphicsVerx100 && gXePlat->graphicsVerx100 < 2000) {
+		wr(gt + GUC_TLB_INV_CR, 1u << 0);
+	} else {
+		wr(gt + PVC_GUC_TLB_INV_DESC1, 1u << 6);
+		wr(gt + PVC_GUC_TLB_INV_DESC0, 1u << 0);
+	}
 	if (fw) forcewake(false, gt);
 }
 
@@ -2313,8 +2348,10 @@ int IntelXe::gtReset() {
 	IOLockUnlock(gH2gLock[0]);
 	int err = firstBatchSetupOnly();   // engines, workarounds, GuC load, hwconfig, CT
 	if (!err && forcewake(true)) {
-		wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340 as bringUp applies it: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
-		wr(0xb194 + 3 * 8, 0xf);             //                                     XEHPC_L3CLOS_MASK(3)
+		if (xePlatformHasVram(gXePlat)) {
+			wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340 as bringUp applies it: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
+			wr(0xb194 + 3 * 8, 0xf);             //                                     XEHPC_L3CLOS_MASK(3)
+		}
 		pcStart();
 		forcewake(false);
 	}
@@ -2730,7 +2767,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	const uint32_t aG = gt ? mAdsG : adsG;
 	if (!fwMem) fwMem = alloc(gActiveGucFwSize, true);
 	if (!adsM) adsM = alloc(privOff + round_page(css->private_data_size), false);
-	if (!miscM) miscM = alloc(gt ? mMiscSize : miscSize, false);
+	if (!miscM) miscM = alloc(gt ? mMiscSize : xeMiscSize(gXePlat), false);
 	if (!fwMem || !adsM || !miscM) {
 		say("allocation failed\n");
 		forcewake(false, gt);
@@ -2774,14 +2811,14 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 			ads->system_info.engine_enabled_masks[e.gucClass] |= 1u << e.phys;
 			ads->system_info.mapping_table[e.gucClass][e.logical] = (uint8_t)e.phys;
 			ads->ads.golden_context_lrca[e.gucClass] =
-				miscG + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
+				miscG + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? xeGoldenCcsOff(gXePlat) : goldenOff);
 			ads->ads.eng_state_size[e.gucClass] = e.lrcSize - 0x1000 - 96 * 4;
 		}
 	}
 	ads->ads.scheduler_policies = aG + offsetof(guc_ads_blob, policies);
 	ads->ads.gt_system_info = aG + offsetof(guc_ads_blob, system_info);
 	ads->ads.private_data = aG + (uint32_t)privOff;
-	if (full) {   // guc_waklv_init: graphics 20.01 (18024947630, 16022287689, 14022293748/22019794406, 16026508708);
+	if (full && (!gXePlat || gXePlat->graphicsVerx100 >= 2000)) {   // guc_waklv_init: Xe2 (20.01/20.04) KLVs; MTL uses none here
 		// on LNL 18024947630 (0x9005) and 14025515070 (0x900e) apply to both GTs; media 13.01: 16026508708, 14025515070 (fw >= 70.53)
 		static const uint32_t klvsBmg[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16};
 		static const uint32_t klvsLnl[] = {0x9005u << 16, 0x9007u << 16, 0x9009u << 16, 0x900bu << 16, 0x900eu << 16};
@@ -2854,7 +2891,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 		params[GUC_CTL_FEATURE] = 1u << 4 | (gMediaSlpc ? 1u << 2 : 0);   // LITE_RESTORE, ENABLE_SLPC
 	} else if (full) {   // guc_init_params_post_hwconfig: feature flags; DUAL_QUEUE WA with CCS on >= 12.70
 		params[GUC_CTL_FEATURE] = 1u << 4 | 1u << 2;   // LITE_RESTORE, ENABLE_SLPC
-		params[GUC_CTL_WA] = 1u << 11;
+		if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) params[GUC_CTL_WA] = 1u << 11;
 	}
 	// xe_uc_load_hw: xe_huc_upload before xe_guc_upload (media GT only; a failed HuC DMA does not stop the GuC)
 	if (full && gt && gHasHucFw) hucUpload();
@@ -2863,9 +2900,10 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	wr(gt + SOFT_SCRATCH0, 0);
 	for (int i = 0; i < GUC_CTL_MAX_DWORDS; i++) wr(gt + SOFT_SCRATCH0 + 4 * (1 + i), params[i]);
 
-	// guc_prepare_xfer (graphics 20: no SRAM-init/MIA-caching bits, GUC_MOCS_INDEX = the MOCS uc_index); GT_PM_CONFIG is
-	// above 0x40000, so the media GuC writes the same register.
-	wr(gt + GUC_SHIM_CONTROL, 1u << 1 | 1u << 9 | 1u << 10 | 1u << 15 | (uint32_t)gXePlat->mocsUcIndex << 24);
+	// guc_prepare_xfer (graphics >= 20 sets GUC_MOCS_INDEX in bits 30:24; MTL 12.70/12.71 omits it, matching xe_probe.cpp)
+	uint32_t shim = 1u << 1 | 1u << 9 | 1u << 10 | 1u << 15;
+	if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) shim |= (uint32_t)gXePlat->mocsUcIndex << 24;
+	wr(gt + GUC_SHIM_CONTROL, shim);
 	wr(GT_PM_CONFIG, 1);
 	wr(gt + PMINTRMSK, rd(gt + PMINTRMSK) & ~(1u << 9));
 
@@ -3334,7 +3372,7 @@ int IntelXe::idledlyStep() {
 // Everything up to a usable GuC submission path: BCS0 state, GuC with the copy class, hwconfig, CT. Leaves forcewake held.
 int IntelXe::firstBatchSetupOnly() {
 	if (!mapBar0()) return ENXIO;
-	if (!miscMem) miscMem = alloc(miscSize, false);
+	if (!miscMem) miscMem = alloc(xeMiscSize(gXePlat), false);
 	if (!miscMem) return ENOMEM;
 	if (!forcewake(true)) return ETIMEDOUT;
 	int err = ggttMap(miscMem, miscG);
@@ -3346,23 +3384,28 @@ int IntelXe::firstBatchSetupOnly() {
 	// Engines: RCS0, BCS0 (BCS8 is Linux's USM reserve) and the CCS instances XEHP_FUSE4 CCS_EN_MASK leaves on of those
 	// the platform's engine mask has (read_compute_fuses_from_reg), then hw_engine_setup_default_state +
 	// xe_hw_engine_enable_ring for each, before the GuC load as in xe_gt_init.
+	const bool isXe2 = !gXePlat || gXePlat->graphicsVerx100 >= 2000;
+	const uint32_t rcsLrcSz = isXe2 ? 0x4000u : 0xe000u;   // xe_gt_lrc_size: PPHWSP + 3 pages (Xe2) or + 13 pages (MTL)
+	const uint32_t ccsLrcSz = isXe2 ? 0x3000u : 0xe000u;   // xe_gt_lrc_size: PPHWSP + 2 pages (Xe2) or + 13 pages (MTL)
 	uint32_t ccs = (rd(0x9114) >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
 	gNumEngines = 0;
-	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, 0x4000, 0x2000};       // RENDER: PPHWSP + 3 pages
-	gEngines[gNumEngines++] = {1, 0, 0, 3, 0x22000, 0x2000, hwspOff};      // COPY: PPHWSP + 1 page
+	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, rcsLrcSz, 0x2000};       // RENDER
+	gEngines[gNumEngines++] = {1, 0, 0, 3, 0x22000, 0x2000, hwspOff};       // COPY: PPHWSP + 1 page
 	static const uint32_t ccsBase[4] = {0x1a000, 0x1c000, 0x1e000, 0x26000};
 	for (uint16_t i = 0, l = 0; i < 4; i++)
-		if (ccs & 1u << i) gEngines[gNumEngines++] = {4, l++, i, 4, ccsBase[i], 0x3000, 0x3000u + i * 0x1000};   // COMPUTE: + 2 pages
+		if (ccs & 1u << i) gEngines[gNumEngines++] = {4, l++, i, 4, ccsBase[i], ccsLrcSz, 0x3000u + i * 0x1000};
 	for (uint32_t i = 0; i < gNumEngines; i++) {
 		const XeEngine &e = gEngines[i];
-		uint32_t readMocs = (e.drmClass == 4 && gXePlat->isDgfx) ? 4 : gXePlat->mocsUcIndex;   // LNL compute uses uc_index
+		uint32_t readMocs = (e.drmClass == 4 && gXePlat->isDgfx) ? 4 : gXePlat->mocsUcIndex;   // LNL/MTL use uc_index
 		wr(e.base + 0xc4, 0x3f7eu << 16 | (uint32_t)gXePlat->mocsUcIndex << 8 | readMocs << 1);   // RING_CMD_CCTL
 		wr(e.base + 0x98, ~0u);                                       // RING_HWSTAM
 		wr(e.base + 0x29c, 8u << 16 | 8u);                            // GFX_MODE: GFX_DISABLE_LEGACY_MODE
-		// CSFE_CHICKEN1: CS_PRIORITY_MEM_READ, and Wa_16021639441 GHWSP_CSB_REPORT_DIS | PPHWSP_CSB_AND_TIMESTAMP_REPORT_DIS
-		wr(e.base + 0xd4, 0xc080u << 16 | 0xc080u);
-		wr(e.base + 0x50, 1u << 28 | 1u << 12);                        // RING_PSMI_CTL: Wa_16023105232
-		engineExtras(e.base, e.drmClass);   // rb7p: NONPRIV whitelist slots, FF_SLICE_CS_CHICKEN1 (render)
+		if (isXe2) {
+			// CSFE_CHICKEN1: CS_PRIORITY_MEM_READ, and Wa_16021639441 GHWSP_CSB_REPORT_DIS | PPHWSP_CSB_AND_TIMESTAMP_REPORT_DIS
+			wr(e.base + 0xd4, 0xc080u << 16 | 0xc080u);
+			wr(e.base + 0x50, 1u << 28 | 1u << 12);                    // RING_PSMI_CTL: Wa_16023105232
+			engineExtras(e.base, e.drmClass);   // rb7p: NONPRIV whitelist slots, FF_SLICE_CS_CHICKEN1 (render)
+		}
 		wr(e.base + 0x80, miscG + e.hwsp);                            // RING_HWS_PGA
 	}
 	if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
@@ -3370,32 +3413,34 @@ int IntelXe::firstBatchSetupOnly() {
 	// xe_wa.c gt_was / engine_was and xe_tuning.c gt_tunings / engine_tunings that match Xe2 (20.01/20.04), applied
 	// over MMIO before the GuC load as xe_gt_init does (render/compute ones once: first render or compute engine).
 	// MCR registers take a plain write as a multicast; masked registers get (bits << 16 | bits).
-	auto setBits = [&](uint32_t r, uint32_t b) { wr(r, rd(r) | b); };
-	auto masked = [&](uint32_t r, uint32_t b) { wr(r, b << 16 | b); };
-	auto field = [&](uint32_t r, uint32_t m, uint32_t v) { wr(r, (rd(r) & ~m) | v); };
-	if (gXePlat->isDgfx) {
-		field(0xb0c8, 0xfffff000, 0x11111000);            // LSN_VC_REG2 weights 1 (16025250150, BMG)
-		setBits(0xe7cc, 1u << 8 | 1u << 15 | 1u << 12);   // LSC_CHICKEN_BIT_0_UDW (16025250150, 16018712365, 14018471104)
-		setBits(0xe7c8, 1u << 13 | 1u << 26);             // LSC_CHICKEN_BIT_0 (18032247524, 14019811474)
-	} else {
-		setBits(0xe7cc, 1u << 15 | 1u << 12);             // LSC_CHICKEN_BIT_0_UDW (16018712365, 14018471104)
-		setBits(0xe7c8, 1u << 13);                        // LSC_CHICKEN_BIT_0 (18032247524)
+	if (isXe2) {
+		auto setBits = [&](uint32_t r, uint32_t b) { wr(r, rd(r) | b); };
+		auto masked = [&](uint32_t r, uint32_t b) { wr(r, b << 16 | b); };
+		auto field = [&](uint32_t r, uint32_t m, uint32_t v) { wr(r, (rd(r) & ~m) | v); };
+		if (gXePlat->isDgfx) {
+			field(0xb0c8, 0xfffff000, 0x11111000);            // LSN_VC_REG2 weights 1 (16025250150, BMG)
+			setBits(0xe7cc, 1u << 8 | 1u << 15 | 1u << 12);   // LSC_CHICKEN_BIT_0_UDW (16025250150, 16018712365, 14018471104)
+			setBits(0xe7c8, 1u << 13 | 1u << 26);             // LSC_CHICKEN_BIT_0 (18032247524, 14019811474)
+		} else {
+			setBits(0xe7cc, 1u << 15 | 1u << 12);             // LSC_CHICKEN_BIT_0_UDW (16018712365, 14018471104)
+			setBits(0xe7c8, 1u << 13);                        // LSC_CHICKEN_BIT_0 (18032247524)
+		}
+		masked(0xe49c, 1u << 14);                         // ROW_CHICKEN3 XE2_EUPEND_CHK_FLUSH_DIS (14020338487)
+		masked(0xe194, 1u << 6);                          // HALF_SLICE_CHICKEN7 CLEAR_OPTIMIZATION_DISABLE (14021402888)
+		masked(0xe4c4, 1u << 6 | 1u << 12);               // TDL_TSL_CHICKEN RES_CHK_SPR_DIS, STK_ID_RESTRICT
+		masked(0xe48c, 1u << 9);                          // ROW_CHICKEN4 DISABLE_TDL_PUSH (18034896535)
+		masked(0xe4f0, 1u << 1);                          // ROW_CHICKEN EARLY_EOT_DIS (16018737384)
+		setBits(0xe530, 1u << 10);                        // RT_CTRL DIS_NULL_QUERY (tuning)
+		field(0xb158, 0x3ff, 0x7f);                       // XEHP_L3SQCREG5 L3 PWM timer (tuning)
+		wr(0x8828, (rd(0x8828) & ~(1u << 18)) | 1u << 23);   // CCCHKNREG1 compression overfetch (tuning, flat CCS)
+		setBits(0xb108, 1u << 28);                        // L3SQCREG3 COMPPWOVERFETCHEN (tuning)
+		setBits(0xb104, 1u << 20);                        // L3SQCREG2 COMPMEMRD256BOVRFETCHEN (tuning)
+		if (gXePlat->graphicsVerx100 == 2004) setBits(0xb154, 1u << 17);   // SCRATCH3_LBCF RWFLUSHALLEN (xe_tuning.c LNL)
+		field(0x4148, 0xf, 0);                            // STATELESS_COMPRESSION_CTRL format 0 (tuning)
+		// rb7p: 18041344222 (xe_wa.c:394, engine_was: GRAPHICS_VERSION_RANGE(2001, 3000), first render or compute engine,
+		// xe_rtp_match_gt_has_discontiguous_dss_groups): TDL_CHICKEN EUSTALL_PERF_SAMPLING_DISABLE (MCR 0xe5f4 bit 5, masked)
+		if (dssGroupsDiscontiguous()) masked(0xe5f4, 1u << 5);
 	}
-	masked(0xe49c, 1u << 14);                         // ROW_CHICKEN3 XE2_EUPEND_CHK_FLUSH_DIS (14020338487)
-	masked(0xe194, 1u << 6);                          // HALF_SLICE_CHICKEN7 CLEAR_OPTIMIZATION_DISABLE (14021402888)
-	masked(0xe4c4, 1u << 6 | 1u << 12);               // TDL_TSL_CHICKEN RES_CHK_SPR_DIS, STK_ID_RESTRICT
-	masked(0xe48c, 1u << 9);                          // ROW_CHICKEN4 DISABLE_TDL_PUSH (18034896535)
-	masked(0xe4f0, 1u << 1);                          // ROW_CHICKEN EARLY_EOT_DIS (16018737384)
-	setBits(0xe530, 1u << 10);                        // RT_CTRL DIS_NULL_QUERY (tuning)
-	field(0xb158, 0x3ff, 0x7f);                       // XEHP_L3SQCREG5 L3 PWM timer (tuning)
-	wr(0x8828, (rd(0x8828) & ~(1u << 18)) | 1u << 23);   // CCCHKNREG1 compression overfetch (tuning, flat CCS)
-	setBits(0xb108, 1u << 28);                        // L3SQCREG3 COMPPWOVERFETCHEN (tuning)
-	setBits(0xb104, 1u << 20);                        // L3SQCREG2 COMPMEMRD256BOVRFETCHEN (tuning)
-	if (gXePlat->graphicsVerx100 == 2004) setBits(0xb154, 1u << 17);   // SCRATCH3_LBCF RWFLUSHALLEN (xe_tuning.c LNL)
-	field(0x4148, 0xf, 0);                            // STATELESS_COMPRESSION_CTRL format 0 (tuning)
-	// rb7p: 18041344222 (xe_wa.c:394, engine_was: GRAPHICS_VERSION_RANGE(2001, 3000), first render or compute engine,
-	// xe_rtp_match_gt_has_discontiguous_dss_groups): TDL_CHICKEN EUSTALL_PERF_SAMPLING_DISABLE (MCR 0xe5f4 bit 5, masked)
-	if (dssGroupsDiscontiguous()) masked(0xe5f4, 1u << 5);
 	// rb7p: hw_engine_init's adjust_idledly ("Ensure IDLEDLY is lower than MAXCNT", xe_hw_engine.c:724-725), after
 	// the engine's reg_sr and RING_HWS_PGA as there; probe only (see adjustIdledly)
 	if (!gIdledlyDone[0]) {
