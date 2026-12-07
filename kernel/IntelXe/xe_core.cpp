@@ -10361,15 +10361,17 @@ static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64
 	// Xe2: decompression (toSys) is format-independent (Bspec 58797), PAT 12 handles it; compression on page-on (!toSys)
 	// supplies UNIFIED_COMPRESSION_FORMAT (Bspec 63919) in DW14 bits 4:0.
 	const uint32_t dstCompFmt = (!toSys && tiledCcs) ? xe2UnifiedCompFormat(l.cpp) : 0u;
+	// Xe2: MOCS index sits at DW1/DW8 bits 27:24 (<< 24); MTL (gen125): bits 27:22 inside 27:21 (<< 22).
+	const uint32_t mocsShift = isXe2Plat() ? 24u : 22u;
 	uint32_t n = 0;
 	cmd[n++] = 2u << 29 | 0x41u << 22 | bpp << 19 | (22 - 2);
-	cmd[n++] = dstTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | dstPitch;   // MOCS index: uc_index
+	cmd[n++] = dstTile << 30 | (uint32_t)gXePlat->mocsUcIndex << mocsShift | dstPitch;   // MOCS index: uc_index
 	cmd[n++] = 0;                                     // dst X1, Y1
 	cmd[n++] = l.height << 16 | l.width;              // dst X2, Y2 (exclusive)
 	cmd[n++] = (uint32_t)dst; cmd[n++] = (uint32_t)(dst >> 32);
 	cmd[n++] = dstMem << 31;                          // dst X/Y offset 0, target memory
 	cmd[n++] = 0;                                     // src X1, Y1
-	cmd[n++] = srcTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | srcPitch;
+	cmd[n++] = srcTile << 30 | (uint32_t)gXePlat->mocsUcIndex << mocsShift | srcPitch;
 	cmd[n++] = (uint32_t)src; cmd[n++] = (uint32_t)(src >> 32);
 	cmd[n++] = srcMem << 31;
 	cmd[n++] = 0; cmd[n++] = 0;                       // src compression format / clear address (Xe2 decomp ignores format)

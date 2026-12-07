@@ -1999,9 +1999,9 @@ void IntelXeFramebuffer::blInit()
 		FBLOG("backlight: off by boot-arg (-intelxefb_nobl)");
 		return;
 	}
-	if (!fIsLnl || !fAux) return;
+	if (!fIsIgfx || !fAux) return;
 	xebl::ProbeInput in = {};
-	in.isLnl = fIsLnl;
+	in.isLnl = fIsIgfx;
 	in.hasAux = fAux != 0;
 	uint8_t hdr[5] = {}, nits[2] = {}, edp[2] = {}, vesa[3] = {};
 	if (dpcd(xebl::kDpcdIntelHdrCap0, hdr, 5, false) == 0) {
@@ -3112,7 +3112,7 @@ bool IntelXeFramebuffer::cursorInit()
 	}
 	const uint32_t buf = rd(PLANE_BUF_CFG1(p)), cur = rd(CUR_BUF_CFG(p));
 	const uint32_t wm0 = rd(PLANE_WM1(p, 0)), wmSagv = rd(PLANE_WM1_SAGV(p));
-	const intelxecursor::DdbPlan plan = intelxecursor::planDdb(fIsLnl, buf, cur, wm0, wmSagv);
+	const intelxecursor::DdbPlan plan = intelxecursor::planDdb(fIsIgfx, buf, cur, wm0, wmSagv);
 	if (!plan.ok) {
 		FBLOG("cursor: no DDB room (plane 1 0x%08x, cursor 0x%08x, wm0 0x%08x, sagv 0x%08x)", buf, cur, wm0, wmSagv);
 		return false;
@@ -3158,8 +3158,9 @@ bool IntelXeFramebuffer::cursorInit()
 	fCurDdb = plan.curStart;
 	cursorWritePtes();
 	fCurReady = true;
-	if (fIsLnl)
-		FBLOG("cursor: hardware cursor ready (LNL Display 20.00), 256x256 ARGB at GGTT 0x%x -> SYSMEM 0x%llx (%u pages), DDB %u-%u",
+	if (fIsIgfx)
+		FBLOG("cursor: hardware cursor ready (%s Display %s), 256x256 ARGB at GGTT 0x%x -> SYSMEM 0x%llx (%u pages), DDB %u-%u",
+		      fIsLnl ? "LNL" : "MTL", fIsLnl ? "20.00" : "14.00",
 		      kCurGgtt, fCurPages[0], intelxecursor::kCurPages, fCurDdb, fCurDdb + kCurDdbBlocks - 1);
 	else
 		FBLOG("cursor: hardware cursor ready, 256x256 ARGB at GGTT 0x%x -> VRAM 0x%llx (%s), DDB %u-%u", kCurGgtt, fCurDpa,
@@ -3197,7 +3198,7 @@ bool IntelXeFramebuffer::cursorBufferAlloc(uint64_t *dpa, void **cookie, IOMemor
 // (cursorRender points the GGTT window at fCurDpa once the new buffer holds the image).
 void IntelXeFramebuffer::cursorBufferUpgrade()
 {
-	if (fIsLnl || fCurBo || fCurBoTries >= 3 || !fCurReady) return;
+	if (fIsIgfx || fCurBo || fCurBoTries >= 3 || !fCurReady) return;
 	fCurBoTries++;
 	uint64_t dpa = 0; void *cookie = nullptr; IOMemoryMap *map = nullptr;
 	if (!cursorBufferAlloc(&dpa, &cookie, &map)) return;
@@ -3209,7 +3210,7 @@ void IntelXeFramebuffer::cursorBufferUpgrade()
 
 void IntelXeFramebuffer::l2Flush()
 {
-	if (fIsLnl) return;   // Wa_16023588340 L2 flush is BMG only
+	if (fIsIgfx) return;   // Wa_16023588340 L2 flush is BMG only
 	IOService *b = intelxe();
 	const OSSymbol *sym = OSSymbol::withCString("intelxeL2Flush");
 	const IOReturn r = (b && sym) ? b->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnUnsupported;
@@ -3227,8 +3228,8 @@ static inline uint32_t premul(uint32_t p)
 // fCurSrc (fCurSrcW x fCurSrcH) into the VRAM buffer, scaled by panel/mode size (bilinear on premultiplied pixels)
 void IntelXeFramebuffer::cursorRender()
 {
-	volatile uint32_t *dst = fIsLnl ? (fCurSysMem ? (volatile uint32_t *)fCurSysMem->getBytesNoCopy() : nullptr)
-	                                : (fCurMap ? (volatile uint32_t *)fCurMap->getVirtualAddress() : nullptr);
+	volatile uint32_t *dst = fIsIgfx ? (fCurSysMem ? (volatile uint32_t *)fCurSysMem->getBytesNoCopy() : nullptr)
+	                                 : (fCurMap ? (volatile uint32_t *)fCurMap->getVirtualAddress() : nullptr);
 	if (!dst || !fCurSrc) return;
 	const uint32_t mw = fCurSpaceW ? fCurSpaceW : fWidth, mh = fCurSpaceH ? fCurSpaceH : fHeight;
 	const bool same = mw == fWidth && mh == fHeight;
@@ -3268,7 +3269,7 @@ void IntelXeFramebuffer::cursorRender()
 	}
 	__asm__ __volatile__("sfence" ::: "memory");
 	fCurFnv = fnv; fCurRenders++;
-	if (fIsLnl) {
+	if (fIsIgfx) {
 		curFlushCpu((void *)dst, kCurBytes);
 		if ((pte(kCurGgtt) & kPteAddr) != fCurPages[0]) cursorWritePtes();
 	} else {
@@ -3296,7 +3297,7 @@ void IntelXeFramebuffer::cursorWriteLocked()
 		// level 0 like the GOP programmed plane 1; 16 blocks of the cursor's 32 hold 8 lines of a 1 KB-per-line cursor.
 		// On LNL (Display 20.00, HAS_HW_SAGV_WM), also program CUR_WM_SAGV (24 blocks) and zero levels 1..5 + transition WMs.
 		wr(CUR_WM(p, 0), intelxecursor::curWm0Val());
-		if (fIsLnl) {
+		if (fIsIgfx) {
 			for (int l = 1; l <= 5; l++) wr(CUR_WM(p, l), 0);
 			wr(CUR_WM_SAGV(p), intelxecursor::curWmSagvVal());
 			wr(CUR_WM_SAGV_TRANS(p), 0);
@@ -4523,7 +4524,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fCurReady) {   // cursor plane off (and its DDB/watermark back to the firmware's zero), then its GGTT window goes
 		cursorPark(true);
 		wr(CUR_WM(fPipe, 0), 0);
-		if (fIsLnl) wr(CUR_WM_SAGV(fPipe), 0);
+		if (fIsIgfx) wr(CUR_WM_SAGV(fPipe), 0);
 		wr(CUR_BUF_CFG(fPipe), 0); wr(CURBASE(fPipe), kCurGgtt);
 		IOSleep(30);
 		for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, 0);

@@ -1094,7 +1094,7 @@ bool IntelXe::start(IOService *provider) {
 	}
 	if (!plat->isDgfx) {
 		gLrcVram = 0;
-		if (plat->platform != XE_LUNARLAKE) gVideoWanted = 0;
+		if (plat->platform != XE_LUNARLAKE && plat->platform != XE_METEORLAKE) gVideoWanted = 0;
 	}
 	if (plat->maxGtPerTile < 2) gVideoWanted = 0;
 	{
@@ -2684,6 +2684,7 @@ void IntelXe::adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t 
 			engine(e.gucClass, e.phys, r, m);
 		}
 	} else {   // media: mediaGucLoad's engine programming
+		const bool media1301Plus = !gXePlat || gXePlat->mediaVerx100 >= 1301;
 		static const uint32_t vcsBase[8] = {0x1c0000, 0x1c4000, 0x1d0000, 0x1d4000, 0x1e0000, 0x1e4000, 0x1f0000, 0x1f4000};
 		static const uint32_t vecsBase[4] = {0x1c8000, 0x1d8000, 0x1e8000, 0x1f8000};
 		for (uint32_t i = 0; i < 12; i++) {
@@ -2695,11 +2696,13 @@ void IntelXe::adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t 
 			r[m++] = {b + 0xc4, kMasked};
 			r[m++] = {b + 0x98, 0};
 			r[m++] = {b + 0x29c, kMasked};
-			r[m++] = {b + 0xd4, kMasked};
-			r[m++] = {b + 0x50, kMasked};
+			if (media1301Plus) {
+				r[m++] = {b + 0xd4, kMasked};
+				r[m++] = {b + 0x50, kMasked};
+			}
 			r[m++] = {b + 0x80, 0};
 			r[m++] = {b + 0xa8, 0};
-			r[m++] = {b + 0x23c, 0};
+			if (media1301Plus) r[m++] = {b + 0x23c, 0};
 			if (gNonpriv) {   // rb7p: RING_FORCE_TO_NONPRIV slots (OAM, DENY)
 				uint32_t s[12];
 				const uint32_t ns = engineNonpriv(vcs ? 2 : 3, s);
@@ -2905,7 +2908,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 		params[GUC_CTL_FEATURE] = 1u << 4 | (gMediaSlpc ? 1u << 2 : 0);   // LITE_RESTORE, ENABLE_SLPC
 	} else if (full) {   // guc_init_params_post_hwconfig: feature flags; DUAL_QUEUE WA with CCS on >= 12.70
 		params[GUC_CTL_FEATURE] = 1u << 4 | 1u << 2;   // LITE_RESTORE, ENABLE_SLPC
-		if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) params[GUC_CTL_WA] = 1u << 11;
+		if (!gXePlat || gXePlat->graphicsVerx100 >= 1270) params[GUC_CTL_WA] = 1u << 11;
 	}
 	// xe_uc_load_hw: xe_huc_upload before xe_guc_upload (media GT only; a failed HuC DMA does not stop the GuC)
 	if (full && gt && gHasHucFw) hucUpload();
@@ -3402,7 +3405,10 @@ int IntelXe::firstBatchSetupOnly() {
 	const bool isXe2 = !gXePlat || gXePlat->graphicsVerx100 >= 2000;
 	const uint32_t rcsLrcSz = isXe2 ? 0x4000u : 0xe000u;   // xe_gt_lrc_size: PPHWSP + 3 pages (Xe2) or + 13 pages (MTL)
 	const uint32_t ccsLrcSz = isXe2 ? 0x3000u : 0xe000u;   // xe_gt_lrc_size: PPHWSP + 2 pages (Xe2) or + 13 pages (MTL)
-	uint32_t ccs = (rd(0x9114) >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
+	// Linux xe_hw_engine.c: Xe2+ reads XEHP_FUSE4[19:16] (read_compute_fuses_from_reg);
+	// MTL (Xe_LPG 12.70/12.71) derives CCS0 from XEHP_GT_COMPUTE_DSS_ENABLE (read_compute_fuses_from_dss).
+	const uint32_t ccsFuse = isXe2 ? ((rd(0x9114) >> 16) & 0xfu) : (rd(XEHP_GT_COMPUTE_DSS_ENABLE) ? 1u : 0u);
+	uint32_t ccs = ccsFuse & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
 	gNumEngines = 0;
 	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, rcsLrcSz, 0x2000};       // RENDER
 	gEngines[gNumEngines++] = {1, 0, 0, 3, 0x22000, 0x2000, hwspOff};       // COPY: PPHWSP + 1 page
@@ -3820,6 +3826,8 @@ int IntelXe::mediaGucLoad() {
 		forcewake(false, M);
 		return err ? err : ETIMEDOUT;
 	}
+	const bool media1301Plus = !gXePlat || gXePlat->mediaVerx100 >= 1301;
+	const uint32_t mediaMocs = gXePlat ? (uint32_t)gXePlat->mocsUcIndex : 3u;
 	static const uint32_t vcsBase[8] = {0x1c0000, 0x1c4000, 0x1d0000, 0x1d4000, 0x1e0000, 0x1e4000, 0x1f0000, 0x1f4000};
 	static const uint32_t vecsBase[4] = {0x1c8000, 0x1d8000, 0x1e8000, 0x1f8000};
 	uint32_t hwsp = 0, nVecs = 0;
@@ -3828,17 +3836,19 @@ int IntelXe::mediaGucLoad() {
 		const bool vcs = i < 8;
 		if (!((vcs ? mVdbox >> i : mVebox >> (i - 8)) & 1)) continue;
 		const uint32_t b = vcs ? vcsBase[i] : vecsBase[i - 8];
-		wr(b + 0xc4, 0x3f7eu << 16 | 3u << 8 | 3u << 1);   // RING_CMD_CCTL: write/read MOCS uc_index 3
-		wr(b + 0x98, ~0u);                                   // RING_HWSTAM
-		wr(b + 0x29c, 8u << 16 | 8u);                        // GFX_MODE: GFX_DISABLE_LEGACY_MODE
-		wr(b + 0xd4, 0xc000u << 16 | 0xc000u);               // CSFE_CHICKEN1: Wa_16021639441 CSB report disables
-		wr(b + 0x50, 1u << 28 | 1u << 12);                   // RING_PSMI_CTL: Wa_16023105232 RC_SEMA_IDLE_MSG_DISABLE
+		wr(b + 0xc4, 0x3f7eu << 16 | mediaMocs << 8 | mediaMocs << 1);   // RING_CMD_CCTL: write/read MOCS uc_index
+		wr(b + 0x98, ~0u);                                               // RING_HWSTAM
+		wr(b + 0x29c, 8u << 16 | 8u);                                    // GFX_MODE: GFX_DISABLE_LEGACY_MODE
+		if (media1301Plus) {
+			wr(b + 0xd4, 0xc000u << 16 | 0xc000u);                       // CSFE_CHICKEN1: Wa_16021639441 (13.01..20.00)
+			wr(b + 0x50, 1u << 28 | 1u << 12);                           // RING_PSMI_CTL: Wa_16023105232 (13.01..30.02)
+		}
 		if (vcs) {
-			wr(b + 0x3f1c, rd(b + 0x3f1c) | 1u << 3);        // VDBOX_CGCTL3F1C MFXPIPE_CLKGATE_DIS (Wa_16021867713)
+			wr(b + 0x3f1c, rd(b + 0x3f1c) | 1u << 3);                    // VDBOX_CGCTL3F1C MFXPIPE_CLKGATE_DIS (Wa_16021867713, 13.00..30.02)
 			if (gXePlat && gXePlat->mediaVerx100 >= 2000)
-				wr(b + 0x3f10, rd(b + 0x3f10) | 1u << 22);   // VDBOX_CGCTL3F10 IECPUNIT_CLKGATE_DIS (Wa_14017421178, media 20.00)
-			else
-				wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);    // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301, media 13.01)
+				wr(b + 0x3f10, rd(b + 0x3f10) | 1u << 22);               // VDBOX_CGCTL3F10 IECPUNIT_CLKGATE_DIS (Wa_14017421178, media 20.00)
+			else if (media1301Plus)
+				wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);                // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301, media 13.01)
 		}
 		engineExtras(b, vcs ? 2 : 3);                        // rb7p: NONPRIV slots (OAM, DENY)
 		wr(b + 0x80, mMiscG + hwsp);                         // RING_HWS_PGA
@@ -3854,8 +3864,8 @@ int IntelXe::mediaGucLoad() {
 		}
 		hwsp += 0x1000;
 	}
-	// rb7p: adjust_idledly for the media engines (hw_engine_init on gt1), at the media GT's first bring-up only
-	if (!gIdledlyDone[1]) {
+	// rb7p: adjust_idledly for the media engines (hw_engine_init on gt1, media >= 13.01), at the media GT's first bring-up only
+	if (media1301Plus && !gIdledlyDone[1]) {
 		adjustIdledlyAll(M, true);
 		gIdledlyDone[1] = true;
 	}
@@ -3864,12 +3874,14 @@ int IntelXe::mediaGucLoad() {
 	if (mHasGsccs) {
 		if (gscWake(true)) {
 			const uint32_t b = GSCCS_RING_BASE;
-			wr(b + 0xc4, 0x3f7eu << 16 | 3u << 8 | 3u << 1);   // RING_CMD_CCTL: write/read MOCS uc_index 3
-			wr(b + 0x98, ~0u);                                   // RING_HWSTAM
-			wr(b + 0x29c, 8u << 16 | 8u);                        // GFX_MODE: GFX_DISABLE_LEGACY_MODE
-			wr(b + 0xd4, 0xc000u << 16 | 0xc000u);               // CSFE_CHICKEN1: Wa_16021639441
-			wr(b + 0x50, 1u << 28 | 1u << 12);                   // RING_PSMI_CTL: Wa_16023105232
-			wr(b + 0x80, mMiscG + mGscHwspOff);                  // RING_HWS_PGA
+			wr(b + 0xc4, 0x3f7eu << 16 | mediaMocs << 8 | mediaMocs << 1);   // RING_CMD_CCTL
+			wr(b + 0x98, ~0u);                                               // RING_HWSTAM
+			wr(b + 0x29c, 8u << 16 | 8u);                                    // GFX_MODE: GFX_DISABLE_LEGACY_MODE
+			if (media1301Plus) {
+				wr(b + 0xd4, 0xc000u << 16 | 0xc000u);                       // CSFE_CHICKEN1: Wa_16021639441
+				wr(b + 0x50, 1u << 28 | 1u << 12);                           // RING_PSMI_CTL: Wa_16023105232
+			}
+			wr(b + 0x80, mMiscG + mGscHwspOff);                              // RING_HWS_PGA
 			say("  GSCCS0 base 0x%x HWSP 0x%x CCTL 0x%08x GFX_MODE 0x%08x\n", b, mMiscG + mGscHwspOff,
 				rd(b + 0xc4), rd(b + 0x29c));
 			gscWake(false);
@@ -3877,8 +3889,12 @@ int IntelXe::mediaGucLoad() {
 			mHasGsccs = false;
 		}
 	}
-	wr(M + 0xc50c, rd(M + 0xc50c) | 1u << 1);    // GUC_INTR_CHICKEN DISABLE_SIGNALING_ENGINES (Wa_16028005424)
-	wr(M + 0x4148, rd(M + 0x4148) & ~0xfu);      // STATELESS_COMPRESSION_CTRL format 0 (tuning, media >= 13.01)
+	if (media1301Plus) {
+		wr(M + 0xc50c, rd(M + 0xc50c) | 1u << 1);    // GUC_INTR_CHICKEN DISABLE_SIGNALING_ENGINES (Wa_16028005424, 13.01..35.00)
+		wr(M + 0x4148, rd(M + 0x4148) & ~0xfu);      // STATELESS_COMPRESSION_CTRL format 0 (tuning, media >= 13.01)
+	} else if (gXePlat && gXePlat->mediaVerx100 == 1300) {
+		wr(M + 0x8718, rd(M + 0x8718) | (1u << 23)); // XELPMP_SQCNT1 ENFORCE_RAR (Wa_22016670082, media 13.00)
+	}
 	if (gXePlat && gXePlat->mediaVerx100 >= 2000) {
 		// xe_tuning.c media 20.00 (Xe2_LPM / LNL): L3/CCS cache tunings and L3 RW flush-all enable so VCS0
 		// end-of-batch flushes push dirty L3 lines out before primary-GT BCS0 copies the decoded frame.
