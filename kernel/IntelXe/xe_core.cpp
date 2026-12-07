@@ -2006,11 +2006,32 @@ int IntelXe::bringUp() {
 	}
 	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
-	gEuMask = rd(XELP_EU_ENABLE);
-	uint32_t fuse3 = rd(0x9118);         // MIRROR_FUSE3: node enable 31:16, L3 mode pattern 7:4
+	const uint32_t euRaw = rd(XELP_EU_ENABLE);
+	if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) {
+		gEuMask = euRaw;
+	} else {
+		// Linux xe_gt_topology.c load_eu_mask: SIMD8 EUs on Xe_LPG/MTL (1 fuse bit == 2 EUs)
+		gEuMask = 0;
+		for (uint32_t i = 0; i < 16; i++)
+			if (euRaw & (1u << i)) gEuMask |= 0x3u << (2u * i);
+	}
+	uint32_t fuse3 = rd(0x9118);         // MIRROR_FUSE3
 	gL3Mask = 0;
-	for (uint32_t b = 0; b < 16; b++)
-		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) {
+		// Xe2: node enable 31:16, L3 mode pattern 7:4
+		for (uint32_t b = 0; b < 16; b++)
+			if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	} else {
+		// Linux xe_gt_topology.c load_l3_bank_mask (GRAPHICS_VERx100 >= 1270):
+		// MEML3_EN_MASK = MIRROR_FUSE3[3:0], GT_L3_EXC_MASK = XEHP_FUSE4(0x9114)[6:4]
+		const uint32_t meml3En = fuse3 & 0xfu;
+		const uint32_t bankVal = (rd(0x9114) >> 4) & 0x7u;
+		uint64_t perNode = 0;
+		for (uint32_t b = 0; b < 2; b++)
+			if (bankVal & (1u << b)) perNode |= 0x3ull << (b * 2);
+		for (uint32_t b = 0; b < 4; b++)
+			if (meml3En & (1u << b)) gL3Mask |= perNode << (b * 4);
+	}
 	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP;
 	// VS_HIT_MAX_VALUE 25:20 = 0x3f is BMG-only (Wa_14021490052 / VS hit max tuning). Xe2 only.
 	if (!gXePlat || gXePlat->graphicsVerx100 >= 2000) {
@@ -7475,7 +7496,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			// which xe sets unconditionally (xe_query.c query_config): DRM_IOCTL_XE_MADVISE purgeable state (vmMadvise).
 			// Not HAS_CPU_ADDR_MIRROR (no SVM / fault mode).
 			r.info[DRM_XE_QUERY_CONFIG_FLAGS] = (gXePlat->isDgfx ? DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM : 0) |
-				DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT |
+				(isXe2Plat() ? DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT : 0) |
 				DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY | DRM_XE_QUERY_CONFIG_FLAG_HAS_DISABLE_STATE_CACHE_PERF_FIX |
 				DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT;
 			r.info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT] = 0x1000;
