@@ -3367,7 +3367,15 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLGL.m"
 #import "NVMTLGLVBlank.m"
 #import "NVMTLEmbedded.m"
+#if __has_include(<Metal/MTL4CommandQueue.h>)
 #import "NVMTLMetal4.m"
+#else
+static BOOL nvmtl_m4_enabled(void) { return NO; }
+void nvmtl_m4_note_buffer(id buf, uint64_t addr, uint64_t length) { (void)buf; (void)addr; (void)length; }
+void nvmtl_m4_install(Class device) { (void)device; }
+int nvmtl_m4_note_current(_Atomic uint64_t note[3], uint64_t addr, uint64_t length) { (void)note; (void)addr; (void)length; return 0; }
+void nvmtl_m4_note_buffer_cached(id buf, uint64_t addr, uint64_t length, _Atomic uint64_t note[3]) { (void)buf; (void)addr; (void)length; (void)note; }
+#endif
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
 #import "NVMTLSass.m"
