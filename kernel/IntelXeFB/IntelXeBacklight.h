@@ -47,6 +47,7 @@ enum Mode : uint8_t {
 	kModeNone         = 0,
 	kModeIntelHdrNits = 1,
 	kModeVesaAux      = 2,
+	kModeMtlPwm       = 3,
 };
 
 struct ProbeInput {
@@ -63,15 +64,22 @@ struct ProbeInput {
 	uint16_t vesaBootRaw;
 	uint16_t edidMinNits;   // 0 if unknown
 	uint16_t edidMaxNits;   // 0 if unknown
+	bool hasMtlPwm;
+	uint8_t pwmIdx;         // 0 or 1 (BXT_BLC_PWM_CTL(idx))
+	uint32_t pwmCtl;
+	uint32_t pwmFreq;
+	uint32_t pwmDuty;
 };
 
 struct Plan {
 	Mode mode;
-	uint16_t hwMin;         // minimum non-zero hardware level (e.g. 10 nits, or 1 for VESA)
-	uint16_t hwMax;         // maximum hardware level (e.g. 507 nits, or 0xFFFF / 0xFF for VESA)
-	uint16_t hwCur;         // initial hardware level (0..hwMax)
+	uint32_t hwMin;         // minimum non-zero hardware level (e.g. 10 nits, 1 for VESA, or freq/100 for PWM)
+	uint32_t hwMax;         // maximum hardware level (e.g. 507 nits, 0xFFFF/0xFF for VESA, or pwmFreq)
+	uint32_t hwCur;         // initial hardware level (0..hwMax)
 	uint8_t vesaBytes;      // 1 or 2 (VESA mode only)
 	uint8_t vesaShift;      // left shift if pwmBits < 8*vesaBytes (VESA mode only)
+	uint8_t pwmIdx;         // 0 or 1 (MTL PWM mode only)
+	bool pwmInverted;       // true if BXT_BLC_PWM_POLARITY (bit 29) is set
 };
 
 // Pure-integer IEEE-754 binary16 (half-precision float) -> rounded uint16_t (clamped to [0, 65535]).
@@ -135,35 +143,50 @@ static inline bool parseDisplayIdLuminance(const uint8_t *edid, uint32_t edidLen
 static inline Plan computePlan(const ProbeInput &in)
 {
 	Plan p = {};
-	if (!in.isLnl || !in.hasAux) return p;
+	if (!in.isLnl) return p;
 
-	// Priority 1: Intel eDP HDR TCON AUX Nits protocol (0x340..0x355).
-	if ((in.intelCap1 & kIntelCap1Nits) && ((in.intelCtrl & kIntelCtrlAuxEnable) || (in.intelCap2 & 0x01u))) {
-		p.mode = kModeIntelHdrNits;
-		uint16_t mx = in.edidMaxNits;
-		if (mx < 50u || mx > 4000u) mx = (in.intelBootNits >= 50u && in.intelBootNits <= 4000u) ? in.intelBootNits : 400u;
-		if (in.intelBootNits > mx && in.intelBootNits <= 4000u) mx = in.intelBootNits;
-		uint16_t mn = (in.edidMinNits >= 1u && in.edidMinNits < mx / 2u) ? in.edidMinNits : 10u;
-		if (mn >= mx) mn = 1u;
-		p.hwMin = mn;
-		p.hwMax = mx;
-		p.hwCur = (in.intelBootNits > 0 && in.intelBootNits <= mx) ? in.intelBootNits : mx;
-		return p;
+	if (in.hasAux) {
+		// Priority 1: Intel eDP HDR TCON AUX Nits protocol (0x340..0x355).
+		if ((in.intelCap1 & kIntelCap1Nits) && ((in.intelCtrl & kIntelCtrlAuxEnable) || (in.intelCap2 & 0x01u))) {
+			p.mode = kModeIntelHdrNits;
+			uint16_t mx = in.edidMaxNits;
+			if (mx < 50u || mx > 4000u) mx = (in.intelBootNits >= 50u && in.intelBootNits <= 4000u) ? in.intelBootNits : 400u;
+			if (in.intelBootNits > mx && in.intelBootNits <= 4000u) mx = in.intelBootNits;
+			uint16_t mn = (in.edidMinNits >= 1u && in.edidMinNits < mx / 2u) ? in.edidMinNits : 10u;
+			if (mn >= mx) mn = 1u;
+			p.hwMin = mn;
+			p.hwMax = mx;
+			p.hwCur = (in.intelBootNits > 0 && in.intelBootNits <= mx) ? in.intelBootNits : mx;
+			return p;
+		}
+
+		// Priority 2: Standard VESA eDP AUX backlight (0x720..0x724).
+		if ((in.edpCap1 & kEdpCap1TconBl) && (in.edpBlCap & kEdpBlCapAuxSet)) {
+			p.mode = kModeVesaAux;
+			const bool is16 = (in.edpBlCap & kEdpBlCap16Bit) != 0;
+			p.vesaBytes = is16 ? 2u : 1u;
+			uint8_t bits = in.edpPwmBits;
+			const uint8_t maxBits = is16 ? 16u : 8u;
+			if (bits == 0 || bits > maxBits) bits = maxBits;
+			p.vesaShift = (uint8_t)(maxBits - bits);
+			p.hwMax = (1u << bits) - 1u;
+			p.hwMin = (p.hwMax >= 100u) ? (p.hwMax / 100u) : 1u;
+			uint32_t cur = (uint32_t)(in.vesaBootRaw >> p.vesaShift);
+			if (cur > p.hwMax) cur = p.hwMax;
+			p.hwCur = cur ? cur : p.hwMax;
+			return p;
+		}
 	}
 
-	// Priority 2: Standard VESA eDP AUX backlight (0x720..0x724).
-	if ((in.edpCap1 & kEdpCap1TconBl) && (in.edpBlCap & kEdpBlCapAuxSet)) {
-		p.mode = kModeVesaAux;
-		const bool is16 = (in.edpBlCap & kEdpBlCap16Bit) != 0;
-		p.vesaBytes = is16 ? 2u : 1u;
-		uint8_t bits = in.edpPwmBits;
-		const uint8_t maxBits = is16 ? 16u : 8u;
-		if (bits == 0 || bits > maxBits) bits = maxBits;
-		p.vesaShift = (uint8_t)(maxBits - bits);
-		p.hwMax = (uint16_t)((1u << bits) - 1u);
-		p.hwMin = (p.hwMax >= 100u) ? (uint16_t)(p.hwMax / 100u) : 1u;
-		uint16_t cur = (uint16_t)(in.vesaBootRaw >> p.vesaShift);
-		if (cur > p.hwMax) cur = p.hwMax;
+	// Priority 3: Meteor Lake South Display PWM backlight (BXT_BLC_PWM_CTL/FREQ/DUTY 0xC8250/0xC8350).
+	if (in.hasMtlPwm && (in.pwmCtl & (1u << 31)) && in.pwmFreq > 0u) {
+		p.mode = kModeMtlPwm;
+		p.pwmIdx = in.pwmIdx;
+		p.pwmInverted = (in.pwmCtl & (1u << 29)) != 0u;
+		p.hwMax = in.pwmFreq;
+		p.hwMin = (p.hwMax >= 100u) ? (p.hwMax / 100u) : 1u;
+		uint32_t rawDuty = in.pwmDuty > p.hwMax ? p.hwMax : in.pwmDuty;
+		uint32_t cur = p.pwmInverted ? (p.hwMax - rawDuty) : rawDuty;
 		p.hwCur = cur ? cur : p.hwMax;
 		return p;
 	}
@@ -220,18 +243,18 @@ static inline uint32_t gamma22Inverse(uint32_t y)
 }
 
 // Pure linear [0..kLinMax] -> hardware level [0, hwMin..hwMax] (A/B fallback when bl_gamma=0).
-static inline uint16_t linearToHw(const Plan &p, uint32_t lin)
+static inline uint32_t linearToHw(const Plan &p, uint32_t lin)
 {
 	if (p.mode == kModeNone || p.hwMax == 0) return 0;
 	if (lin == 0) return 0;
 	if (lin >= kLinMax) return p.hwMax;
 	const uint64_t span = (uint64_t)(p.hwMax - p.hwMin);
 	const uint64_t hw = (uint64_t)p.hwMin + (span * lin + kLinMax / 2u) / kLinMax;
-	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
+	return hw > p.hwMax ? p.hwMax : (uint32_t)hw;
 }
 
 // Perceptual gamma-2.2 slider [0..kLinMax] -> hardware level [0, hwMin..hwMax].
-static inline uint16_t perceptualToHw(const Plan &p, uint32_t slider)
+static inline uint32_t perceptualToHw(const Plan &p, uint32_t slider)
 {
 	if (p.mode == kModeNone || p.hwMax == 0) return 0;
 	if (slider == 0) return 0;
@@ -239,18 +262,18 @@ static inline uint16_t perceptualToHw(const Plan &p, uint32_t slider)
 	const uint32_t lin = gamma22Forward(slider);
 	const uint64_t span = (uint64_t)(p.hwMax - p.hwMin);
 	const uint64_t hw = (uint64_t)p.hwMin + (span * lin + kLinMax / 2u) / kLinMax;
-	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
+	return hw > p.hwMax ? p.hwMax : (uint32_t)hw;
 }
 
 // Perceptual macOS "brightness" slider [0..kUiMax] -> hardware level [0, hwMin..hwMax].
-static inline uint16_t uiToHw(const Plan &p, uint32_t ui)
+static inline uint32_t uiToHw(const Plan &p, uint32_t ui)
 {
 	if (p.mode == kModeNone || p.hwMax == 0 || ui == 0) return 0;
 	if (ui >= kUiMax) return p.hwMax;
 	return perceptualToHw(p, ui << 6);
 }
 
-static inline uint32_t hwToLinear(const Plan &p, uint16_t hw)
+static inline uint32_t hwToLinear(const Plan &p, uint32_t hw)
 {
 	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
 	if (hw >= p.hwMax) return kLinMax;
@@ -262,7 +285,7 @@ static inline uint32_t hwToLinear(const Plan &p, uint16_t hw)
 	return lin;
 }
 
-static inline uint32_t hwToPerceptual(const Plan &p, uint16_t hw)
+static inline uint32_t hwToPerceptual(const Plan &p, uint32_t hw)
 {
 	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
 	if (hw >= p.hwMax) return kLinMax;
@@ -273,7 +296,7 @@ static inline uint32_t hwToPerceptual(const Plan &p, uint16_t hw)
 	return x;
 }
 
-static inline uint32_t hwToUi(const Plan &p, uint16_t hw)
+static inline uint32_t hwToUi(const Plan &p, uint32_t hw)
 {
 	if (p.mode == kModeNone || p.hwMax == 0 || hw == 0) return 0;
 	if (hw >= p.hwMax) return kUiMax;
@@ -285,7 +308,7 @@ static inline uint32_t hwToUi(const Plan &p, uint16_t hw)
 }
 
 // Encode hardware level into the 2-byte DPCD payload (little-endian for Intel HDR nits, big-endian for VESA AUX).
-static inline uint32_t encodePayload(const Plan &p, uint16_t hw, uint8_t out[2])
+static inline uint32_t encodePayload(const Plan &p, uint32_t hw, uint8_t out[2])
 {
 	if (p.mode == kModeIntelHdrNits) {
 		out[0] = (uint8_t)(hw & 0xFFu);
@@ -312,6 +335,7 @@ static inline const char *modeName(Mode m)
 	switch (m) {
 	case kModeIntelHdrNits: return "intel-hdr-nits";
 	case kModeVesaAux:      return "vesa-aux";
+	case kModeMtlPwm:       return "mtl-pwm";
 	default:                return "none";
 	}
 }

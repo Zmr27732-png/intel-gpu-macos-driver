@@ -355,11 +355,13 @@ static inline int psrSetupTimeUs(uint8_t dpcdPsrCaps) {
 	return (int)(330u - 55u * code);
 }
 
-// Compute Xe2_LPD (Display 20.00) eDP PSR1 register & DPCD values.
+// Compute Display 14.00 (MTL) / Display 20.00 (LNL) eDP PSR1 register & DPCD values.
 // mode: 1 = PSR1 link-standby, 2 = PSR1 link-off (deepest, allows DC5/DC6 with screen on).
+// allowEntrySetupFrames: true on Display >= 20 (LNL), false on Display 14 (MTL, bits 17:16 absent).
 static inline Psr1Config computePsr1Config(uint8_t dpcd0002, uint8_t dpcd0070, uint8_t dpcd0071,
                                            uint32_t vdisplay, uint32_t vtotal, uint32_t htotal,
-                                           uint32_t pclkKhz, int mode, bool safestTp = false) {
+                                           uint32_t pclkKhz, int mode, bool safestTp = false,
+                                           bool allowEntrySetupFrames = true) {
 	Psr1Config c{};
 	if ((mode != 1 && mode != 2) || (dpcd0070 & 0x07u) < 1u) return c;
 	if (!vdisplay || vtotal <= vdisplay + 1u || !htotal || !pclkKhz) return c;
@@ -374,7 +376,12 @@ static inline Psr1Config computePsr1Config(uint8_t dpcd0002, uint8_t dpcd0070, u
 
 	c.setupTimeUs = (uint32_t)setupUs;
 	c.setupLines  = (uint32_t)lines;
-	c.entrySetupFrames = (lines > vblankLines) ? 1u : 0u; // Display >= 20 supports 1..3 setup frames
+	if (lines > vblankLines) {
+		if (!allowEntrySetupFrames) return c; // Display 14.00 (MTL) cannot use ENTRY_SETUP_FRAMES
+		c.entrySetupFrames = 1u;              // Display >= 20 supports 1..3 setup frames
+	} else {
+		c.entrySetupFrames = 0u;
+	}
 	c.linkStandby = (mode == 1);
 	c.idleFrames  = 6u; // Linux minimum: covers HW off-by-one
 
@@ -388,7 +395,7 @@ static inline Psr1Config computePsr1Config(uint8_t dpcd0002, uint8_t dpcd0070, u
 
 	uint32_t ctl = kPsrEnable | kPsrCrcEnable | kPsrTp4Time0us | (c.idleFrames & kPsrIdleFramesMask);
 	if (c.linkStandby) ctl |= kPsrLinkStandby;
-	ctl |= ((uint32_t)(c.entrySetupFrames & 0x3u) << kPsrEntrySetupShift);
+	if (allowEntrySetupFrames) ctl |= ((uint32_t)(c.entrySetupFrames & 0x3u) << kPsrEntrySetupShift);
 	if (dpcd0002 & (1u << 6)) ctl |= kPsrTp1Tp3; // DP_TPS3_SUPPORTED
 	if (safestTp) ctl |= kPsrTp1Time2500us | kPsrTp2Tp3Time2500us;
 	else          ctl |= kPsrTp1Time500us  | kPsrTp2Tp3Time500us;

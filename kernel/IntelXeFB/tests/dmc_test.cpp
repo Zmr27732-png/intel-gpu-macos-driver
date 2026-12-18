@@ -162,6 +162,14 @@ static void testPsr1() {
 		check(((ct.psrCtl >> kPsrEntrySetupShift) & 3u) == 1u, "tight vblank sets LNL_EDP_PSR_ENTRY_SETUP_FRAMES(1)");
 		check((ct.psrCtl & kPsrTp1Tp3) == 0u, "no TPS3 when DPCD 0002 bit 6 = 0");
 	}
+	// Display 14.00 (MTL): tight vblank must be rejected (no ENTRY_SETUP_FRAMES field), normal vblank clears bits 17:16
+	{
+		auto mtlBad = computePsr1Config(0x84, 0x01, 0x00, 1800, 1840, 3254, 749720, 2, true, false);
+		check(!mtlBad.valid, "MTL Display 14.00 rejects tight vblank needing entrySetupFrames");
+		auto mtlOk = computePsr1Config(0xC4, 0x01, 0x00, 1600, 1700, 2720, 553580, 2, true, false);
+		check(mtlOk.valid && mtlOk.entrySetupFrames == 0u, "MTL 2560x1600@120Hz PSR1 valid with 0 setup frames");
+		check(((mtlOk.psrCtl >> kPsrEntrySetupShift) & 3u) == 0u, "MTL EDP_PSR_CTL bits 17:16 stay 0");
+	}
 	// Unsupported panel or bad mode -> invalid
 	check(!computePsr1Config(0xC4, 0x00, 0x00, 1800, 1920, 3254, 749720, 1).valid, "reject panel without PSR");
 	check(!computePsr1Config(0xC4, 0x01, 0x0E, 1800, 1920, 3254, 749720, 1).valid, "reject reserved setup time code 7");
@@ -205,7 +213,7 @@ int main(int argc, char **argv) {
 	testSyntheticDmc();
 	testPowerWells();
 	testPsr1();
-	if (argc > 1) testRealBlob(argv[1]);
+	for (int i = 1; i < argc; i++) testRealBlob(argv[i]);
 	printf("dmc_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

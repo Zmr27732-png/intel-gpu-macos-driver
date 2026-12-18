@@ -103,6 +103,16 @@ int main()
 	CHECK(vp.hwMax == 4095u && vp.hwCur == 2048u, "VESA boot cur shifted");
 	CHECK(encodePayload(vp, 0x0ABC, buf) == 2u && buf[0] == 0xAB && buf[1] == 0xC0, "VESA big-endian shifted");
 
+	// 8. Meteor Lake South Display PWM fallback (HP ProBook 440 G11: freq=192000, ctl=0x80000000)
+	ProbeInput mtl = {};
+	mtl.isLnl = true; mtl.hasAux = true;
+	mtl.hasMtlPwm = true; mtl.pwmIdx = 0; mtl.pwmCtl = 0x80000000u; mtl.pwmFreq = 192000u; mtl.pwmDuty = 192000u;
+	Plan mp = computePlan(mtl);
+	CHECK(mp.mode == kModeMtlPwm && !mp.pwmInverted && mp.pwmIdx == 0, "MTL PWM selected");
+	CHECK(mp.hwMin == 1920u && mp.hwMax == 192000u && mp.hwCur == 192000u, "MTL PWM 32-bit bounds");
+	CHECK(uiToHw(mp, kUiMax) == 192000u && hwToUi(mp, 192000u) == kUiMax, "MTL PWM full brightness round-trip");
+	CHECK(perceptualToHw(mp, 32768) >= 40000u && perceptualToHw(mp, 32768) <= 46000u, "MTL PWM 50% perceptual duty");
+
 	printf("backlight_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }
